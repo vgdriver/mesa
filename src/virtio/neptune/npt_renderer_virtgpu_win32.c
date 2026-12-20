@@ -697,11 +697,14 @@ virtgpu_shmem_reclaim_supported(struct npt_virtgpu *gpu)
 }
 
 static struct npt_renderer_shmem *
-npt_vgw32_shmem_create(struct npt_renderer *r, size_t size)
+npt_vgw32_shmem_create(struct npt_renderer *r, size_t size, bool gpu_importable)
 {
    struct npt_virtgpu *gpu = (struct npt_virtgpu *)r;
 
    const size_t alloc_size = (size_t)npt_align64(size, 4096);
+   uint32_t blob_flags = VIOGPU_BLOB_FLAG_USE_MAPPABLE;
+   if (gpu_importable)
+      blob_flags |= VIOGPU_BLOB_FLAG_USE_CROSS_DEVICE;
 
    D3DKMT_HANDLE alloc = 0, res_kmt = 0;
    uint32_t res_id = 0;
@@ -709,7 +712,7 @@ npt_vgw32_shmem_create(struct npt_renderer *r, size_t size)
    uint64_t cookie = 0;
    NTSTATUS status = virtgpu_resource_create_blob(
       gpu, VIOGPU_BLOB_MEM_HOST3D,
-      VIOGPU_BLOB_FLAG_USE_MAPPABLE,
+      blob_flags,
       alloc_size, 0, &res_id, &alloc, &res_kmt, &kmd_va, &cookie);
    if (!NT_SUCCESS(status))
       return NULL;

@@ -97,7 +97,7 @@ npt_renderer_event_ring_end(const struct npt_renderer_info *info)
 
 struct npt_renderer_shmem_ops {
    struct npt_renderer_shmem *(*create)(struct npt_renderer *renderer,
-                                        size_t size);
+                                        size_t size, bool gpu_importable);
    void (*destroy)(struct npt_renderer *renderer,
                    struct npt_renderer_shmem *shmem);
 
@@ -344,19 +344,33 @@ npt_renderer_submit_cmd_sync(struct npt_renderer *renderer,
 }
 
 static inline struct npt_renderer_shmem *
-npt_renderer_shmem_create(struct npt_renderer *renderer, size_t size)
+npt_renderer_shmem_create_with_flags(struct npt_renderer *renderer,
+                                     size_t size, bool gpu_importable)
 {
-   struct npt_renderer_shmem *s = renderer->shmem_ops.create(renderer, size);
+   struct npt_renderer_shmem *s =
+      renderer->shmem_ops.create(renderer, size, gpu_importable);
    if (s != NULL || renderer->shmem_trim == NULL)
       return s;
    /* The store ran dry: reclaim unmapped heap windows and retry.  A
     * second pass releases everything releasable -- the first pass frees
     * `size` bytes but not necessarily `size` CONTIGUOUS bytes. */
    if (renderer->shmem_trim(renderer, size) > 0)
-      s = renderer->shmem_ops.create(renderer, size);
+      s = renderer->shmem_ops.create(renderer, size, gpu_importable);
    if (s == NULL && renderer->shmem_trim(renderer, UINT64_MAX) > 0)
-      s = renderer->shmem_ops.create(renderer, size);
+      s = renderer->shmem_ops.create(renderer, size, gpu_importable);
    return s;
+}
+
+static inline struct npt_renderer_shmem *
+npt_renderer_shmem_create(struct npt_renderer *renderer, size_t size)
+{
+   return npt_renderer_shmem_create_with_flags(renderer, size, false);
+}
+
+static inline struct npt_renderer_shmem *
+npt_renderer_shmem_create_gpu(struct npt_renderer *renderer, size_t size)
+{
+   return npt_renderer_shmem_create_with_flags(renderer, size, true);
 }
 
 static inline bool

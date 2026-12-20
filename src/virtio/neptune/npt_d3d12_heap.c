@@ -247,7 +247,7 @@ npt_d3d12_heap_create_shmem_backed(void *device_wrapper, const GUID *riid,
       }
    }
 
-   h->shmem = npt_renderer_shmem_create(dev->renderer, (size_t)size);
+   h->shmem = npt_renderer_shmem_create_gpu(dev->renderer, (size_t)size);
    if (!h->shmem) {
       npt_log("d3d12_heap: shmem create (%" PRIu64 " bytes) failed", size);
       free(h);

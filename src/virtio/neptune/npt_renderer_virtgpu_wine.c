@@ -161,8 +161,9 @@ static int unixlib_virtgpu_prime_handle_to_fd(int fd, uint32_t gem_handle)
 }
 
 static struct npt_renderer_shmem *
-npt_vgw_shmem_create(struct npt_renderer *r, size_t size)
+npt_vgw_shmem_create(struct npt_renderer *r, size_t size, bool gpu_importable)
 {
+   (void)gpu_importable;
    struct npt_virtgpu_wine *gpu = (struct npt_virtgpu_wine *)r;
 
    size_t alloc_size = (size_t)align64(size, 4096);

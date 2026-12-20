@@ -361,6 +361,7 @@ typedef struct _VIOGPU_RESOURCE_3D_OPTIONS
 
 #define VIOGPU_BLOB_FLAG_USE_MAPPABLE     0x0001
 #define VIOGPU_BLOB_FLAG_USE_SHAREABLE    0x0002
+#define VIOGPU_BLOB_FLAG_USE_CROSS_DEVICE 0x0004
 //#define VIOGPU_BLOB_FLAG_USE_CROSS_DEVICE 0x0004
 #define VIOGPU_BLOB_FLAG_PINNED           0x0008
 // Blob that exists only so its resource owns a kernel allocation: no res_id is

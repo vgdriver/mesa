@@ -690,7 +690,7 @@ npt_d3d11_buffer_add_external_slot(struct npt_d3d11_buffer *b,
     * whole number of its pages: 16 KiB on Apple silicon. */
    const size_t size = ((size_t)aux->byte_width + 16383u) & ~(size_t)16383u;
    struct npt_renderer *rndr = aux->com->base.device->renderer;
-   struct npt_renderer_shmem *shmem = rndr->shmem_ops.create(rndr, size);
+   struct npt_renderer_shmem *shmem = rndr->shmem_ops.create(rndr, size, true);
    if (!shmem) {
       /* With no shmem the host has nothing to rename onto. */
       if (cookie == 0)

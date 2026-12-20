@@ -93,8 +93,9 @@ struct npt_vtest {
 };
 
 static struct npt_renderer_shmem *
-npt_vtest_shmem_create(struct npt_renderer *r, size_t sz)
+npt_vtest_shmem_create(struct npt_renderer *r, size_t sz, bool gpu_importable)
 {
+   (void)gpu_importable;
    struct npt_vtest *v = (struct npt_vtest *)r;
 
    EnterCriticalSection(&v->sock_cs);
