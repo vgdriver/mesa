@@ -635,7 +635,9 @@ t12CreateStreamPipelineState(PTRITON12_DEVICE p,
                              const D3D12_GRAPHICS_PIPELINE_STATE_DESC *gd,
                              const D3D12_SHADER_BYTECODE *as,
                              const D3D12_SHADER_BYTECODE *ms,
-                             BOOL depthBounds, TRITON12_PSO *pso)
+                             BOOL depthBounds,
+                             const D3D12_VIEW_INSTANCING_DESC *vi,
+                             TRITON12_PSO *pso)
 {
     unsigned char buf[2048];
     SIZE_T off = 0;
@@ -693,6 +695,8 @@ t12CreateStreamPipelineState(PTRITON12_DEVICE p,
     PUT(DEPTH_STENCIL_FORMAT, &gd->DSVFormat, DXGI_FORMAT);
     PUT(SAMPLE_DESC, &gd->SampleDesc, DXGI_SAMPLE_DESC);
     PUT(NODE_MASK, &gd->NodeMask, UINT);
+    if (vi && vi->ViewInstanceCount > 0)
+        PUT(VIEW_INSTANCING, vi, D3D12_VIEW_INSTANCING_DESC);
 #undef PUT_SHADER
 #undef PUT
 
@@ -863,6 +867,22 @@ t12CreatePipelineStateImpl(D3D12DDI_HDEVICE hDevice,
     gd.NodeMask = pArgs->NodeMask;
 
     const BOOL depthBounds = ds && ds->d.DepthBoundsTestEnable;
+    D3D12_VIEW_INSTANCING_DESC vi;
+    const D3D12_VIEW_INSTANCING_DESC *pVi = NULL;
+    if (pArgs75 && pArgs75->ViewInstancingDesc.ViewInstanceCount > 0) {
+        _Static_assert(sizeof(D3D12DDI_VIEW_INSTANCE_LOCATION) ==
+                       sizeof(D3D12_VIEW_INSTANCE_LOCATION),
+                       "D3D12_VIEW_INSTANCE_LOCATION layout mismatch");
+        _Static_assert(sizeof(D3D12DDI_VIEW_INSTANCING_DESC) ==
+                       sizeof(D3D12_VIEW_INSTANCING_DESC),
+                       "D3D12_VIEW_INSTANCING_DESC layout mismatch");
+        vi.ViewInstanceCount = pArgs75->ViewInstancingDesc.ViewInstanceCount;
+        vi.pViewInstanceLocations =
+            (const D3D12_VIEW_INSTANCE_LOCATION *)
+                pArgs75->ViewInstancingDesc.pViewInstanceLocations;
+        vi.Flags = (D3D12_VIEW_INSTANCING_FLAGS)pArgs75->ViewInstancingDesc.Flags;
+        pVi = &vi;
+    }
     if (pArgs75 && (pArgs75->hMeshShader.pDrvPrivate ||
                     pArgs75->hAmplificationShader.pDrvPrivate)) {
         D3D12_SHADER_BYTECODE as, ms;
@@ -870,7 +890,8 @@ t12CreatePipelineStateImpl(D3D12DDI_HDEVICE hDevice,
         t12ShaderBytecode(pArgs75->hMeshShader, &ms);
         if (!ms.pShaderBytecode)
             return E_INVALIDARG;
-        return t12CreateStreamPipelineState(p, &gd, &as, &ms, depthBounds, pso);
+        return t12CreateStreamPipelineState(p, &gd, &as, &ms, depthBounds, pVi,
+                                            pso);
     }
 
     /* The host-backend vertex-fetch workaround the D3D11 input-layout path
@@ -892,8 +913,9 @@ t12CreatePipelineStateImpl(D3D12DDI_HDEVICE hDevice,
         }
     }
 
-    if (depthBounds) {
-        hr = t12CreateStreamPipelineState(p, &gd, NULL, NULL, TRUE, pso);
+    if (depthBounds || pVi) {
+        hr = t12CreateStreamPipelineState(p, &gd, NULL, NULL, depthBounds, pVi,
+                                          pso);
     } else {
         hr = ID3D12Device_CreateGraphicsPipelineState(
             p->pDev, &gd, &IID_ID3D12PipelineState, (void **)&pso->pPSO);

@@ -1506,7 +1506,9 @@ t12WriteBufferImmediate(D3D12DDI_HCOMMANDLIST hList, UINT Count,
 static VOID APIENTRY
 t12SetViewInstanceMask(D3D12DDI_HCOMMANDLIST hList, UINT Mask)
 {
-    (void)hList; (void)Mask;
+    ID3D12GraphicsCommandList1 *l1 = t12ListIface(t12List(hList), T12_LIST1);
+    if (l1)
+        ID3D12GraphicsCommandList1_SetViewInstanceMask(l1, Mask);
 }
 
 /* ---------- _0050 .. _0062 entries: none of these features is reported

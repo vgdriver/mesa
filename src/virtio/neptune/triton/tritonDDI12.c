@@ -542,9 +542,8 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
         if (OPT12_AT(0033)) {
             D3D12DDI_D3D12_OPTIONS_DATA_0033 *o =
                 (D3D12DDI_D3D12_OPTIONS_DATA_0033 *)pArgs->pData;
-            CAP12_TODO("OPTIONS.ViewInstancingTier", o->ViewInstancingTier,
-                       OPTIONS3, hc->options3.ViewInstancingTier, 0,
-                       "pfnSetViewInstanceMask + PSO view-instancing desc not implemented");
+            CAP12_HOST("OPTIONS.ViewInstancingTier", o->ViewInstancingTier,
+                       OPTIONS3, hc->options3.ViewInstancingTier);
             /* Shader-side: SV_Barycentrics is evaluated by the host. */
             CAP12_HOST("OPTIONS.BarycentricsSupported", o->BarycentricsSupported,
                        OPTIONS3, hc->options3.BarycentricsSupported);
