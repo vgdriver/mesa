@@ -109,9 +109,10 @@ tritonSharedBridgeReleaseImportRes(void *pDeviceWrapper, uint32_t alloc,
    npt_renderer_release_import_res(dev->renderer, alloc, res_kmt);
 }
 
-void *
-tritonSharedBridgeOpenRes(void *pDeviceWrapper, uint32_t res_id,
-                          const struct triton_shared_texture_desc *opts)
+static void *
+triton_shared_bridge_open_res_iid(void *pDeviceWrapper, uint32_t res_id,
+                                  const struct triton_shared_texture_desc *opts,
+                                  const GUID *iid)
 {
    if (!pDeviceWrapper || !res_id || !opts)
       return NULL;
@@ -158,6 +159,22 @@ tritonSharedBridgeOpenRes(void *pDeviceWrapper, uint32_t res_id,
       return NULL;
    }
 
-   return npt_com_get_or_wrap(dev, &NPT_IID_ID3D11Texture2D, mint,
+   return npt_com_get_or_wrap(dev, iid, mint,
                               (struct npt_com_base *)pDeviceWrapper);
+}
+
+void *
+tritonSharedBridgeOpenRes(void *pDeviceWrapper, uint32_t res_id,
+                          const struct triton_shared_texture_desc *opts)
+{
+   return triton_shared_bridge_open_res_iid(pDeviceWrapper, res_id, opts,
+                                            &NPT_IID_ID3D11Texture2D);
+}
+
+void *
+tritonSharedBridgeOpenRes12(void *pDeviceWrapper, uint32_t res_id,
+                            const struct triton_shared_texture_desc *opts)
+{
+   return triton_shared_bridge_open_res_iid(pDeviceWrapper, res_id, opts,
+                                            &NPT_IID_ID3D12Resource);
 }

@@ -803,6 +803,13 @@ t12DestroyHeapAndResource(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap,
         ID3D12Resource_Release(r->pResource);
         r->pResource = NULL;
     }
+    if (r && r->IsOpened && (r->hImportAlloc || r->hImportResKmt) &&
+        p && p->pDev) {
+        tritonSharedBridgeReleaseImportRes(p->pDev, r->hImportAlloc,
+                                           r->hImportResKmt);
+        r->hImportAlloc = 0;
+        r->hImportResKmt = 0;
+    }
     /* The KM allocation owns the virtio blob; deallocating it unrefs the
      * host resource once every opener has closed. */
     if (r)
@@ -1228,9 +1235,115 @@ t12OpenHeapAndResource(D3D12DDI_HDEVICE hDevice,
                        D3D12DDI_HHEAP hHeap, D3D12DDI_HRTRESOURCE hRTResource,
                        D3D12DDI_HRESOURCE hResource)
 {
-    (void)hDevice; (void)pOpen; (void)hHeap; (void)hRTResource; (void)hResource;
-    TR_LOG("12.OpenHeapAndResource -- NOTIMPL");
-    return E_NOTIMPL;
+    PTRITON12_DEVICE p = triton12Device(hDevice);
+    PTRITON12_HEAP h = (PTRITON12_HEAP)hHeap.pDrvPrivate;
+    PTRITON12_RESOURCE r = (PTRITON12_RESOURCE)hResource.pDrvPrivate;
+    if (!p || !p->pDev || !r || !pOpen ||
+        pOpen->NumAllocations < 1 || !pOpen->pOpenAllocationInfo)
+        return E_INVALIDARG;
+
+    memset(r, 0, sizeof(*r));
+    if (h)
+        memset(h, 0, sizeof(*h));
+
+    const VIOGPU_CREATE_ALLOCATION_EXCHANGE *ax =
+        (const VIOGPU_CREATE_ALLOCATION_EXCHANGE *)
+            pOpen->pOpenAllocationInfo[0].pPrivateDriverData;
+    if (!ax ||
+        pOpen->pOpenAllocationInfo[0].PrivateDriverDataSize < sizeof(*ax) ||
+        ax->Type != VIOGPU_RESOURCE_TYPE_SHARED) {
+        TR_LOG("12.OpenHeapAndResource: unsupported allocation type=%d",
+               ax ? (int)ax->Type : -1);
+        return E_NOTIMPL;
+    }
+
+    const VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS *so = &ax->OptionsShared;
+
+    tritonKmEnsureRuntimeCtx(&p->Km);
+
+    VIOGPU_ESCAPE esc;
+    memset(&esc, 0, sizeof(esc));
+    esc.Type = VIOGPU_RES_INFO;
+    esc.DataLength = sizeof(esc.ResourceInfo);
+    esc.ResourceInfo.ResHandle = pOpen->pOpenAllocationInfo[0].hAllocation;
+    HRESULT hr = tritonKmEscape(&p->Km, &esc);
+    if (FAILED(hr) || !esc.ResourceInfo.IsCreated || !esc.ResourceInfo.Id) {
+        TR_LOG("12.OpenHeapAndResource: RES_INFO failed hr=0x%08lx created=%d id=%u",
+               (unsigned long)hr, esc.ResourceInfo.IsCreated,
+               esc.ResourceInfo.Id);
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    const UINT32 res_id = esc.ResourceInfo.Id;
+
+    if (!tritonSharedBridgeImportRes(p->pDev, res_id, so->allocation_size,
+                                     &r->hImportAlloc, &r->hImportResKmt)) {
+        TR_LOG("12.OpenHeapAndResource: transport attach failed for res_id=%u",
+               res_id);
+    }
+
+    struct triton_shared_texture_desc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.blob_id          = so->blob_id;
+    desc.create_ctx_id    = so->create_ctx_id;
+    desc.plane_count      = so->plane_count;
+    desc.texture_layout   = so->texture_layout;
+    desc.modifier         = so->modifier;
+    desc.allocation_size  = so->allocation_size;
+    for (UINT i = 0; i < so->plane_count && i < TRITON_SHARED_MAX_PLANES; i++) {
+        desc.planes[i].offset = so->planes[i].offset;
+        desc.planes[i].pitch  = so->planes[i].pitch;
+    }
+    desc.width            = so->width;
+    desc.height           = so->height;
+    desc.mip_levels       = so->mip_levels;
+    desc.array_size       = so->array_size;
+    desc.format           = so->format;
+    desc.sample_count     = so->sample_count;
+    desc.usage            = so->usage;
+    desc.bind_flags       = so->bind_flags;
+    desc.cpu_access_flags = so->cpu_access_flags;
+    desc.misc_flags       = so->misc_flags;
+
+    ID3D12Resource *imported =
+        (ID3D12Resource *)tritonSharedBridgeOpenRes12(p->pDev, res_id, &desc);
+    if (!imported) {
+        TR_LOG("12.OpenHeapAndResource: open res_id=%u failed", res_id);
+        if (r->hImportAlloc || r->hImportResKmt) {
+            tritonSharedBridgeReleaseImportRes(p->pDev, r->hImportAlloc,
+                                               r->hImportResKmt);
+            r->hImportAlloc = 0;
+            r->hImportResKmt = 0;
+        }
+        return E_FAIL;
+    }
+
+    r->pResource                  = imported;
+    r->hRTResource                = hRTResource;
+    r->IsOpened                   = TRUE;
+    r->Desc.ResourceType          = D3D12DDI_RT_TEXTURE2D;
+    r->Desc.Width                 = so->width;
+    r->Desc.Height                = so->height;
+    r->Desc.DepthOrArraySize      = so->array_size ? (UINT16)so->array_size : 1;
+    r->Desc.MipLevels             = so->mip_levels ? (UINT16)so->mip_levels : 1;
+    r->Desc.Format                = (DXGI_FORMAT)so->format;
+    r->Desc.SampleDesc.Count      = so->sample_count ? so->sample_count : 1;
+    r->Desc.SampleDesc.Quality    = 0;
+    r->Desc.Layout                = D3D12DDI_TL_UNDEFINED;
+    if (so->bind_flags & D3D11_BIND_RENDER_TARGET)
+        r->Desc.Flags |= D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET;
+    if (so->bind_flags & D3D11_BIND_DEPTH_STENCIL)
+        r->Desc.Flags |= D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL;
+    if (so->bind_flags & D3D11_BIND_SHADER_RESOURCE)
+        r->Desc.Flags |= D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE;
+    if (so->bind_flags & D3D11_BIND_UNORDERED_ACCESS)
+        r->Desc.Flags |= D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS;
+
+    if (h)
+        h->pResource = imported;
+
+    TR_LOG_HOT("12.OpenHeapAndResource: res_id=%u %ux%u fmt=%u -> %p",
+               res_id, so->width, so->height, so->format, (void *)imported);
+    return S_OK;
 }
 
 /* ---------- fences ---------- */

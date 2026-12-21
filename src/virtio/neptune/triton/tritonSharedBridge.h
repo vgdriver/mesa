@@ -104,6 +104,10 @@ void tritonSharedBridgeReleaseImportRes(void *pDeviceWrapper, uint32_t alloc,
 void *tritonSharedBridgeOpenRes(void *pDeviceWrapper, uint32_t res_id,
                                 const struct triton_shared_texture_desc *desc);
 
+/* D3D12 consumer variant: returns an ID3D12Resource* COM wrapper. */
+void *tritonSharedBridgeOpenRes12(void *pDeviceWrapper, uint32_t res_id,
+                                  const struct triton_shared_texture_desc *desc);
+
 #ifdef __cplusplus
 }
 #endif

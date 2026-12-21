@@ -205,6 +205,11 @@ typedef struct TRITON12_RESOURCE
      * a present source a companion in its place where the source's shape
      * allows one. */
     BOOL                         ResidencyOnlyAlloc;
+    /* Cross-process opened shared resource (t12OpenHeapAndResource):
+     * transport attach handles released on DestroyHeapAndResource. */
+    BOOL                         IsOpened;
+    UINT32                       hImportAlloc;
+    UINT32                       hImportResKmt;
 } TRITON12_RESOURCE, *PTRITON12_RESOURCE;
 
 typedef struct TRITON12_QUERYHEAP
