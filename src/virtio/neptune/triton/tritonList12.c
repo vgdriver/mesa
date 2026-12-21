@@ -36,7 +36,7 @@ t12ListApiType(D3D12DDI_COMMAND_LIST_TYPE Type,
     return D3D12_COMMAND_LIST_TYPE_DIRECT;
 }
 
-enum { T12_LIST1, T12_LIST2, T12_LIST6 };
+enum { T12_LIST1, T12_LIST2, T12_LIST4, T12_LIST6 };
 
 static void *
 t12ListIface(PTRITON12_LIST l, UINT which)
@@ -44,6 +44,7 @@ t12ListIface(PTRITON12_LIST l, UINT which)
     static const IID *const iids[] = {
         &IID_ID3D12GraphicsCommandList1,
         &IID_ID3D12GraphicsCommandList2,
+        &IID_ID3D12GraphicsCommandList4,
         &IID_ID3D12GraphicsCommandList6,
     };
     if (!l || !l->pList)
@@ -69,6 +70,9 @@ t12ListSetTable(PTRITON12_DEVICE p, D3D12DDI_COMMAND_LIST_TYPE type,
     const UINT idx = (type == D3D12DDI_COMMAND_LIST_TYPE_BUNDLE) ? 1 : 0;
     p->pUMCallbacks->pfnSetCommandListDDITableCb(
         hRTList, p->pAdapter->hRTTableCmdList[idx]);
+    if (p->pAdapter->hRTTableRenderPass[idx].handle)
+        p->pUMCallbacks->pfnSetCommandListDDITableCb(
+            hRTList, p->pAdapter->hRTTableRenderPass[idx]);
 }
 
 /* A failed host Reset/Close on a VOID DDI: without pfnSetErrorCb the API
@@ -1724,10 +1728,165 @@ triton12InstallListDeviceFuncs0080(D3D12DDI_DEVICE_FUNCS_CORE_0080 *t)
     t->pfnImplicitShaderCacheControl      = t12ImplicitShaderCacheControl;
 }
 
+static void
+t12TranslateRenderPassBeginningAccess(
+    const D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_0053 *src,
+    D3D12_RENDER_PASS_BEGINNING_ACCESS *dst)
+{
+    memset(dst, 0, sizeof(*dst));
+    dst->Type = (D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE)src->Type;
+    if (src->Type == D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_CLEAR) {
+        dst->Clear.ClearValue.Format = src->Clear.ClearValue.Format;
+        memcpy(dst->Clear.ClearValue.Color, src->Clear.ClearValue.Color,
+               sizeof(dst->Clear.ClearValue.Color));
+    }
+}
+
+static void
+t12TranslateRenderPassEndingAccess(
+    const D3D12DDI_RENDER_PASS_ENDING_ACCESS_0053 *src,
+    D3D12_RENDER_PASS_ENDING_ACCESS *dst)
+{
+    memset(dst, 0, sizeof(*dst));
+    dst->Type = (D3D12_RENDER_PASS_ENDING_ACCESS_TYPE)src->Type;
+    if (src->Type == D3D12DDI_RENDER_PASS_ENDING_ACCESS_TYPE_0053_RESOLVE) {
+        PTRITON12_RESOURCE rSrc = (PTRITON12_RESOURCE)src->Resolve.hSrcResource.pDrvPrivate;
+        PTRITON12_RESOURCE rDst = (PTRITON12_RESOURCE)src->Resolve.hDstResource.pDrvPrivate;
+        dst->Resolve.pSrcResource = rSrc ? rSrc->pResource : NULL;
+        dst->Resolve.pDstResource = rDst ? rDst->pResource : NULL;
+        dst->Resolve.SubresourceCount = src->Resolve.SubresourceCount;
+        dst->Resolve.pSubresourceParameters =
+            (const D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS *)
+                src->Resolve.pSubresourceParameters;
+        dst->Resolve.Format = src->Resolve.Format;
+        dst->Resolve.ResolveMode = (D3D12_RESOLVE_MODE)src->Resolve.ResolveMode;
+        dst->Resolve.PreserveResolveSource = src->Resolve.PreserveResolveSource;
+    }
+}
+
+static VOID APIENTRY
+t12BeginRenderPass(D3D12DDI_HCOMMANDLIST hList,
+                   UINT NumRenderTargets,
+                   const D3D12DDIARG_RENDER_PASS_RENDER_TARGET_DESC_0053 *pRenderTargets,
+                   const D3D12DDIARG_RENDER_PASS_DEPTH_STENCIL_DESC_0053 *pDepthStencil,
+                   D3D12DDIARG_RENDER_PASS_FLAGS_0053 Flags)
+{
+    ID3D12GraphicsCommandList4 *l4 = t12ListIface(t12List(hList), T12_LIST4);
+    if (!l4)
+        return;
+
+    _Static_assert(sizeof(D3D12DDI_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS_0053) ==
+                   sizeof(D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS),
+                   "Resolve subresource parameters layout mismatch");
+
+    D3D12_RENDER_PASS_RENDER_TARGET_DESC rts[8];
+    UINT n = (NumRenderTargets > 8) ? 8 : NumRenderTargets;
+    for (UINT i = 0; i < n && pRenderTargets; i++) {
+        rts[i].cpuDescriptor.ptr = (SIZE_T)pRenderTargets[i].cpuDescriptor.ptr;
+        t12TranslateRenderPassBeginningAccess(&pRenderTargets[i].BeginningAccess,
+                                              &rts[i].BeginningAccess);
+        t12TranslateRenderPassEndingAccess(&pRenderTargets[i].EndingAccess,
+                                           &rts[i].EndingAccess);
+    }
+
+    D3D12_RENDER_PASS_DEPTH_STENCIL_DESC ds;
+    if (pDepthStencil) {
+        ds.cpuDescriptor.ptr = (SIZE_T)pDepthStencil->cpuDescriptor.ptr;
+        t12TranslateRenderPassBeginningAccess(&pDepthStencil->DepthBeginningAccess,
+                                              &ds.DepthBeginningAccess);
+        t12TranslateRenderPassBeginningAccess(&pDepthStencil->StencilBeginningAccess,
+                                              &ds.StencilBeginningAccess);
+        t12TranslateRenderPassEndingAccess(&pDepthStencil->DepthEndingAccess,
+                                           &ds.DepthEndingAccess);
+        t12TranslateRenderPassEndingAccess(&pDepthStencil->StencilEndingAccess,
+                                           &ds.StencilEndingAccess);
+    }
+
+    TR_LOG_HOT("12.BeginRenderPass: num=%u ds=%d flags=0x%x",
+               n, (int)(pDepthStencil != NULL), (UINT)Flags);
+    ID3D12GraphicsCommandList4_BeginRenderPass(
+        l4, n, (n && pRenderTargets) ? rts : NULL,
+        pDepthStencil ? &ds : NULL, (D3D12_RENDER_PASS_FLAGS)Flags);
+}
+
+static VOID APIENTRY
+t12EndRenderPass(D3D12DDI_HCOMMANDLIST hList)
+{
+    ID3D12GraphicsCommandList4 *l4 = t12ListIface(t12List(hList), T12_LIST4);
+    if (!l4)
+        return;
+    TR_LOG_HOT("12.EndRenderPass");
+    ID3D12GraphicsCommandList4_EndRenderPass(l4);
+}
+
+void
+triton12InstallRenderPassFuncs(D3D12DDI_RENDER_PASS_FUNCS_0053 *t)
+{
+    t->pfnBeginRenderPass = t12BeginRenderPass;
+    t->pfnEndRenderPass   = t12EndRenderPass;
+}
+
 void
 triton12InstallListFuncs0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *t)
 {
     t->pfnDispatchMesh = t12DispatchMesh;
+}
+
+static VOID APIENTRY
+t12Barrier0094(D3D12DDI_HCOMMANDLIST hList,
+               UINT32 NumBarriers,
+               const D3D12DDIARG_BARRIER_0094 *pBarriers)
+{
+    (void)hList;
+    (void)NumBarriers;
+    (void)pBarriers;
+}
+
+static VOID APIENTRY
+t12OmSetAlphaBlendFactor0092(D3D12DDI_HCOMMANDLIST hList, FLOAT Alpha)
+{
+    (void)hList;
+    (void)Alpha;
+}
+
+static VOID APIENTRY
+t12OmSetFrontAndBackStencilRef0095(D3D12DDI_HCOMMANDLIST hList,
+                                   UINT FrontStencilRef,
+                                   UINT BackStencilRef)
+{
+    (void)BackStencilRef;
+    t12OmSetStencilRef(hList, FrontStencilRef);
+}
+
+static VOID APIENTRY
+t12RSSetDepthBias0099(D3D12DDI_HCOMMANDLIST hList,
+                      FLOAT DepthBias,
+                      FLOAT DepthBiasClamp,
+                      FLOAT SlopeScaledDepthBias)
+{
+    (void)hList;
+    (void)DepthBias;
+    (void)DepthBiasClamp;
+    (void)SlopeScaledDepthBias;
+}
+
+static VOID APIENTRY
+t12IASetIndexBufferStripCutValue0099(
+    D3D12DDI_HCOMMANDLIST hList,
+    D3D12DDI_INDEX_BUFFER_STRIP_CUT_VALUE IBStripCutValue)
+{
+    (void)hList;
+    (void)IBStripCutValue;
+}
+
+void
+triton12InstallListFuncs0099(D3D12DDI_COMMAND_LIST_FUNCS_3D_0099 *t)
+{
+    t->pfnBarrier                       = t12Barrier0094;
+    t->pfnOmSetAlphaBlendFactor         = t12OmSetAlphaBlendFactor0092;
+    t->pfnOmSetFrontAndBackStencilRef   = t12OmSetFrontAndBackStencilRef0095;
+    t->pfnRSSetDepthBias                = t12RSSetDepthBias0099;
+    t->pfnIASetIndexBufferStripCutValue = t12IASetIndexBufferStripCutValue0099;
 }
 
 void

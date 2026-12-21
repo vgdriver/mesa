@@ -32,6 +32,7 @@ typedef struct TRITON12_ADAPTER
      * pfnSetCommandListDDITableCb or the runtime dispatches through a
      * NULL table. */
     D3D12DDI_HRTTABLE       hRTTableCmdList[2];
+    D3D12DDI_HRTTABLE       hRTTableRenderPass[2];
     /* Host capset TRITON_HOSTCAP_* bits (tritonSharedBridgeAdapterProbe),
      * latched at OpenAdapter12.  Gates every capability whose backing
      * varies by host backend (DXIL/SM6, FL 12_0). */
@@ -336,7 +337,7 @@ typedef struct TRITON12_LIST
      * recording entries do not QueryInterface per call.  IfaceTried marks
      * an index as resolved, NULL included.  A list records on one thread
      * at a time, so no lock. */
-    void                        *pIface[3];
+    void                        *pIface[4];
     UINT                         IfaceTried;
     PTRITON12_DEVICE             pDev;
     /* Recording-thread stamp, kept only under
@@ -395,6 +396,8 @@ void triton12InstallPipelineFuncs0080(D3D12DDI_DEVICE_FUNCS_CORE_0080 *t);
 void triton12InstallResourceFuncs0080(D3D12DDI_DEVICE_FUNCS_CORE_0080 *t);
 void triton12InstallListDeviceFuncs0080(D3D12DDI_DEVICE_FUNCS_CORE_0080 *t);
 void triton12InstallListFuncs0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *t);
+void triton12InstallListFuncs0099(D3D12DDI_COMMAND_LIST_FUNCS_3D_0099 *t);
+void triton12InstallRenderPassFuncs(D3D12DDI_RENDER_PASS_FUNCS_0053 *t);
 
 /* Give a presentable committed resource its shared-blob KM allocation,
  * which the runtime's kernel present needs to flip it.  pSurf is the host

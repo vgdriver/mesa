@@ -163,15 +163,15 @@ triton12GetSupportedVersions(D3D12DDI_HADAPTER hAdapter,
     /* One revision.  A lower revision is not a weaker promise but a
      * different one -- smaller tables the fill must know how to populate
      * -- so the list holds exactly the build FillDDITable assembles:
-     * _0082 (R8) on a host with a DXIL front end, _0022 (R3) without
-     * one.  The R8 contract makes the runtime refuse a driver that
+     * _0101 (R8, required by D3D12Core for RenderPassTier >= 1) on a host
+     * with a DXIL front end, _0022 (R3) without one.  The R8 contract makes the runtime refuse a driver that
      * advertises no DXIL (D3D12CreateDevice fails DXGI_ERROR_UNSUPPORTED
      * right after its caps sweep); under R3 the SM 5.1-only list at
      * FL 11_1 is accepted.  FillDDITable copies the _0022 image for an
      * R3-sized table. */
     PTRITON12_ADAPTER pAdapter = (PTRITON12_ADAPTER)hAdapter.pDrvPrivate;
     const BOOL hostDxil = pAdapter && (pAdapter->HostCaps & TRITON_HOSTCAP_DXIL);
-    const UINT64 kSupportedVersions[] = { hostDxil ? D3D12DDI_SUPPORTED_0082
+    const UINT64 kSupportedVersions[] = { hostDxil ? D3D12DDI_SUPPORTED_0101
                                                    : D3D12DDI_SUPPORTED_0022 };
     const UINT32 kCount = 1;
 
@@ -583,9 +583,22 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
         if (OPT12_AT(0053)) {
             D3D12DDI_D3D12_OPTIONS_DATA_0053 *o =
                 (D3D12DDI_D3D12_OPTIONS_DATA_0053 *)pArgs->pData;
-            CAP12_TODO("OPTIONS.RenderPassTier", o->RenderPassTier, OPTIONS5,
-                       hc->options5.RenderPassesTier, 0,
-                       "pfnBeginRenderPass/pfnEndRenderPass not implemented");
+            if (hostCaps & TRITON_HOSTCAP_DXIL) {
+                UINT tier = hc->options5.RenderPassesTier;
+                if (tier < (UINT)D3D12DDI_RENDER_PASS_TIER_1)
+                    tier = (UINT)D3D12DDI_RENDER_PASS_TIER_1;
+                if (tier > (UINT)D3D12DDI_RENDER_PASS_TIER_2)
+                    tier = (UINT)D3D12DDI_RENDER_PASS_TIER_2;
+                CAP12_FIXED("OPTIONS.RenderPassTier", o->RenderPassTier, OPTIONS5,
+                            hc->options5.RenderPassesTier,
+                            (D3D12DDI_RENDER_PASS_TIER)tier,
+                            "forwarded to host ID3D12GraphicsCommandList4::Begin/EndRenderPass");
+            } else {
+                CAP12_FIXED("OPTIONS.RenderPassTier", o->RenderPassTier, OPTIONS5,
+                            hc->options5.RenderPassesTier,
+                            D3D12DDI_RENDER_PASS_TIER_NOT_SUPPORTED,
+                            "no-DXIL host uses _0022 DDI");
+            }
         }
         if (OPT12_AT(0054)) {
             D3D12DDI_D3D12_OPTIONS_DATA_0054 *o =
@@ -1149,20 +1162,60 @@ triton12QueryNodeMap(D3D12DDI_HDEVICE hDevice, UINT NumPhysicalAdapters,
         pMap[i] = i;
 }
 
-/* ---------- extended features (table type 8): none supported ---------- */
+/* ---------- extended features (table type 8) ---------- */
+
+static BOOL
+triton12HasRenderPass(D3D12DDI_HDEVICE hDevice)
+{
+    PTRITON12_DEVICE p = (PTRITON12_DEVICE)hDevice.pDrvPrivate;
+    return p && p->pAdapter && (p->pAdapter->HostCaps & TRITON_HOSTCAP_DXIL);
+}
+
+static HRESULT
+triton12GetSupportedExtendedFeaturesCommon(D3D12DDI_HDEVICE hDevice,
+                                           BOOL allowRenderPass,
+                                           UINT32 *puFeatures,
+                                           D3D12DDI_FEATURE_0020 *pFeatures)
+{
+    const BOOL hasRenderPass = allowRenderPass && triton12HasRenderPass(hDevice);
+    const UINT32 count = hasRenderPass ? 1 : 0;
+    TR_LOG("12.GetSupportedExtendedFeatures: n=%u count=%u",
+           puFeatures ? *puFeatures : 0, count);
+    if (!puFeatures)
+        return E_INVALIDARG;
+    if (!pFeatures) {
+        *puFeatures = count;
+        return S_OK;
+    }
+    if (hasRenderPass && *puFeatures >= 1) {
+        pFeatures[0] = D3D12DDI_FEATURE_0043_RENDER_PASS;
+        *puFeatures = 1;
+    } else {
+        *puFeatures = 0;
+    }
+    return S_OK;
+}
 
 static HRESULT APIENTRY
 triton12GetSupportedExtendedFeatures(D3D12DDI_HDEVICE hDevice,
                                      UINT32 *puFeatures,
                                      D3D12DDI_FEATURE_0020 *pFeatures)
 {
-    (void)hDevice;
-    (void)pFeatures;
-    TR_LOG_HOT("12.GetSupportedExtendedFeatures: n=%u", puFeatures ? *puFeatures : 0);
-    if (!puFeatures)
-        return E_INVALIDARG;
-    *puFeatures = 0; /* no extended features */
-    return S_OK;
+    return triton12GetSupportedExtendedFeaturesCommon(hDevice, TRUE, puFeatures,
+                                                      pFeatures);
+}
+
+static HRESULT APIENTRY
+triton12GetSupportedExtendedFeatures0096(
+    D3D12DDI_HDEVICE hDevice,
+    D3D12DDI_FEATURE_0020 HighestAllowedFeatureNumber,
+    UINT32 *puFeatures,
+    D3D12DDI_FEATURE_0020 *pFeatures)
+{
+    const BOOL allow =
+        (int)HighestAllowedFeatureNumber >= (int)D3D12DDI_FEATURE_0043_RENDER_PASS;
+    return triton12GetSupportedExtendedFeaturesCommon(hDevice, allow, puFeatures,
+                                                      pFeatures);
 }
 
 static HRESULT APIENTRY
@@ -1171,11 +1224,23 @@ triton12GetSupportedExtendedFeatureVersions(D3D12DDI_HDEVICE hDevice,
                                             UINT32 *puFeatureVersions,
                                             UINT32 *pFeatureVersions)
 {
-    (void)hDevice;
-    (void)pFeatureVersions;
     TR_LOG("12.GetSupportedExtendedFeatureVersions: feature=%d", (int)Feature);
     if (!puFeatureVersions)
         return E_INVALIDARG;
+    if (Feature == D3D12DDI_FEATURE_0043_RENDER_PASS &&
+        triton12HasRenderPass(hDevice)) {
+        if (!pFeatureVersions) {
+            *puFeatureVersions = 1;
+            return S_OK;
+        }
+        if (*puFeatureVersions >= 1) {
+            pFeatureVersions[0] = D3D12DDI_FEATURE_VERSION_RENDER_PASS_0053_0;
+            *puFeatureVersions = 1;
+        } else {
+            *puFeatureVersions = 0;
+        }
+        return S_OK;
+    }
     *puFeatureVersions = 0;
     return S_OK;
 }
@@ -1185,10 +1250,14 @@ triton12EnableExtendedFeature(D3D12DDI_HDEVICE hDevice,
                               D3D12DDI_FEATURE_0020 Feature,
                               UINT32 FeatureVersion)
 {
-    (void)hDevice;
     TR_LOG("12.EnableExtendedFeature: feature=%d ver=%u", (int)Feature,
            FeatureVersion);
-    return E_NOTIMPL; /* nothing to enable */
+    if (Feature == D3D12DDI_FEATURE_0043_RENDER_PASS &&
+        FeatureVersion == D3D12DDI_FEATURE_VERSION_RENDER_PASS_0053_0 &&
+        triton12HasRenderPass(hDevice)) {
+        return S_OK;
+    }
+    return E_NOTIMPL;
 }
 
 static HRESULT APIENTRY
@@ -1209,7 +1278,11 @@ triton12GetOptionalDDITables(D3D12DDI_HADAPTER hAdapter,
                              UINT32 *puEntries,
                              D3D12DDI_TABLE_REQUEST *pTables)
 {
-    (void)hAdapter;
+    PTRITON12_ADAPTER pAdapter = (PTRITON12_ADAPTER)hAdapter.pDrvPrivate;
+    (void)pAdapter;
+    const BOOL hasRenderPass = FALSE;
+    const UINT32 totalEntries = hasRenderPass ? 2 : 1;
+
     TR_LOG_HOT("12.GetOptionalDDITables: puEntries=%p(%u) pTables=%p",
            (void *)puEntries, puEntries ? *puEntries : 0, (void *)pTables);
     if (!puEntries)
@@ -1218,16 +1291,21 @@ triton12GetOptionalDDITables(D3D12DDI_HADAPTER hAdapter,
      * CDXGISwapChain::InitializeSwapChainDeviceState throws E_INVALIDARG
      * and D3D12 swapchain creation fails. */
     if (!pTables) {
-        *puEntries = 1;
+        *puEntries = totalEntries;
         return S_OK;
     }
-    if (*puEntries >= 1) {
-        pTables[0].tableType = D3D12DDI_TABLE_TYPE_DXGI;
-        pTables[0].numTables = 1;
-        *puEntries = 1;
-    } else {
-        *puEntries = 0;
+    UINT32 written = 0;
+    if (*puEntries > written) {
+        pTables[written].tableType = D3D12DDI_TABLE_TYPE_DXGI;
+        pTables[written].numTables = 1;
+        written++;
     }
+    if (hasRenderPass && *puEntries > written) {
+        pTables[written].tableType = D3D12DDI_TABLE_TYPE_0043_RENDER_PASS;
+        pTables[written].numTables = 2;
+        written++;
+    }
+    *puEntries = written;
     return S_OK;
 }
 
@@ -1343,6 +1421,10 @@ triton12FillDDITable(D3D12DDI_HADAPTER hAdapter,
             if (tableSize >= sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074))
                 triton12InstallListFuncs0074(
                     (D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *)pTable);
+            /* _0099 appends enhanced barrier and dynamic state slots. */
+            if (tableSize >= sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0099))
+                triton12InstallListFuncs0099(
+                    (D3D12DDI_COMMAND_LIST_FUNCS_3D_0099 *)pTable);
         }
         /* Only _0022 and _0074 are negotiated (GetSupportedVersions);
          * any other size keeps just the implemented slots. */
@@ -1364,6 +1446,17 @@ triton12FillDDITable(D3D12DDI_HADAPTER hAdapter,
         t12StubFill_DXGI1_6_1_DDI_BASE_FUNCTIONS(
             (DXGI1_6_1_DDI_BASE_FUNCTIONS *)pTable, tableSize);
         break;
+    case D3D12DDI_TABLE_TYPE_0096_EXTENDED_FEATURES: {
+        if (tableSize < sizeof(D3D12DDI_EXTENDED_FEATURES_FUNCS_0096))
+            break;
+        D3D12DDI_EXTENDED_FEATURES_FUNCS_0096 *t =
+            (D3D12DDI_EXTENDED_FEATURES_FUNCS_0096 *)pTable;
+        t->pfnGetSupportedExtendedFeatures = triton12GetSupportedExtendedFeatures0096;
+        t->pfnGetSupportedExtendedFeatureVersions = triton12GetSupportedExtendedFeatureVersions;
+        t->pfnEnableExtendedFeature = triton12EnableExtendedFeature;
+        t->pfnSetExtendedFeatureCallbacks = triton12SetExtendedFeatureCallbacks;
+        break;
+    }
     case D3D12DDI_TABLE_TYPE_0020_EXTENDED_FEATURES: {
         if (tableSize < sizeof(D3D12DDI_EXTENDED_FEATURES_FUNCS_0021))
             break;
@@ -1376,6 +1469,16 @@ triton12FillDDITable(D3D12DDI_HADAPTER hAdapter,
         t->pfnGetSupportedExtendedFeatureVersions = triton12GetSupportedExtendedFeatureVersions;
         t->pfnEnableExtendedFeature = triton12EnableExtendedFeature;
         t->pfnSetExtendedFeatureCallbacks = triton12SetExtendedFeatureCallbacks;
+        break;
+    }
+    case D3D12DDI_TABLE_TYPE_0043_RENDER_PASS: {
+        TR_LOG("12.FillDDITable RENDER_PASS size=%zu num=%u", tableSize, tableNum);
+        if (tableSize < sizeof(D3D12DDI_RENDER_PASS_FUNCS_0053))
+            break;
+        PTRITON12_ADAPTER pAdapter = (PTRITON12_ADAPTER)hAdapter.pDrvPrivate;
+        if (pAdapter && tableNum < 2)
+            pAdapter->hRTTableRenderPass[tableNum] = hRTTable;
+        triton12InstallRenderPassFuncs((D3D12DDI_RENDER_PASS_FUNCS_0053 *)pTable);
         break;
     }
     default:

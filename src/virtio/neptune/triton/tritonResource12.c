@@ -15,6 +15,7 @@
  */
 
 #include "triton12.h"
+#include "tritonSharedBridge.h"
 #include "triton_log.h"
 
 /* ---------- DDI -> API translation helpers ---------- */
@@ -272,6 +273,60 @@ triton12CreateCompanion(PTRITON12_DEVICE p, PTRITON12_RESOURCE r,
     return S_OK;
 }
 
+static D3D12_RESOURCE_STATES
+t12InitialState(PTRITON12_DEVICE p, UINT32 rawState, D3D12_HEAP_TYPE heapType)
+{
+    if (!p || !p->pAdapter || !(p->pAdapter->HostCaps & TRITON_HOSTCAP_DXIL))
+        return (D3D12_RESOURCE_STATES)rawState;
+
+    switch ((D3D12DDI_BARRIER_LAYOUT)rawState) {
+    case D3D12DDI_BARRIER_LAYOUT_UNDEFINED:
+        if (heapType == D3D12_HEAP_TYPE_UPLOAD)
+            return D3D12_RESOURCE_STATE_GENERIC_READ;
+        if (heapType == D3D12_HEAP_TYPE_READBACK)
+            return D3D12_RESOURCE_STATE_COPY_DEST;
+        return D3D12_RESOURCE_STATE_COMMON;
+    case D3D12DDI_BARRIER_LAYOUT_COMMON:
+    case D3D12DDI_BARRIER_LAYOUT_VIDEO_QUEUE_COMMON:
+        return D3D12_RESOURCE_STATE_COMMON;
+    case D3D12DDI_BARRIER_LAYOUT_GENERIC_READ:
+    case D3D12DDI_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ:
+    case D3D12DDI_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ:
+    case D3D12DDI_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE:
+        return D3D12_RESOURCE_STATE_GENERIC_READ;
+    case D3D12DDI_BARRIER_LAYOUT_RENDER_TARGET:
+        return D3D12_RESOURCE_STATE_RENDER_TARGET;
+    case D3D12DDI_BARRIER_LAYOUT_UNORDERED_ACCESS:
+    case D3D12DDI_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS:
+    case D3D12DDI_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS:
+        return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    case D3D12DDI_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE:
+        return D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    case D3D12DDI_BARRIER_LAYOUT_DEPTH_STENCIL_READ:
+        return D3D12_RESOURCE_STATE_DEPTH_READ;
+    case D3D12DDI_BARRIER_LAYOUT_SHADER_RESOURCE:
+    case D3D12DDI_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE:
+    case D3D12DDI_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE:
+        return D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    case D3D12DDI_BARRIER_LAYOUT_COPY_SOURCE:
+    case D3D12DDI_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE:
+    case D3D12DDI_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE:
+        return D3D12_RESOURCE_STATE_COPY_SOURCE;
+    case D3D12DDI_BARRIER_LAYOUT_COPY_DEST:
+    case D3D12DDI_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST:
+    case D3D12DDI_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST:
+        return D3D12_RESOURCE_STATE_COPY_DEST;
+    case D3D12DDI_BARRIER_LAYOUT_RESOLVE_SOURCE:
+        return D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+    case D3D12DDI_BARRIER_LAYOUT_RESOLVE_DEST:
+        return D3D12_RESOURCE_STATE_RESOLVE_DEST;
+    case D3D12DDI_BARRIER_LAYOUT_SHADING_RATE_SOURCE:
+        return D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE;
+    default:
+        return D3D12_RESOURCE_STATE_COMMON;
+    }
+}
+
 static HRESULT APIENTRY
 t12CreateHeapAndResourceCore(D3D12DDI_HDEVICE hDevice,
                          const D3D12DDIARG_CREATEHEAP_0001 *pHeapDesc,
@@ -391,7 +446,7 @@ t12CreateHeapAndResourceCore(D3D12DDI_HDEVICE hDevice,
             if (SUCCEEDED(hhr)) {
                 hhr = ID3D12Device_CreatePlacedResource(
                     p->pDev, h->pHeap, 0, &desc,
-                    (D3D12_RESOURCE_STATES)pResDesc->InitialResourceState,
+                    t12InitialState(p, (UINT32)pResDesc->InitialResourceState, hd.Properties.Type),
                     pClear, &IID_ID3D12Resource, (void **)&r->pResource);
                 if (SUCCEEDED(hhr)) {
                     h->pResource = r->pResource;
@@ -416,7 +471,7 @@ t12CreateHeapAndResourceCore(D3D12DDI_HDEVICE hDevice,
 
         HRESULT hr = ID3D12Device_CreateCommittedResource(
             p->pDev, &props, hf, &desc,
-            (D3D12_RESOURCE_STATES)pResDesc->InitialResourceState,
+            t12InitialState(p, (UINT32)pResDesc->InitialResourceState, props.Type),
             pClear, &IID_ID3D12Resource, (void **)&r->pResource);
         TR_LOG_HR(hr, "12.CreateHeapAndResource(committed): type=%d w=%llu fmt=%d "
                "state=0x%x heapFlags=0x%x heapBytes=0x%llx heapAlign=0x%llx "
@@ -450,7 +505,7 @@ t12CreateHeapAndResourceCore(D3D12DDI_HDEVICE hDevice,
                          (D3D12_HEAP_FLAGS)0x40000000u;
                     hr = ID3D12Device_CreateCommittedResource(
                         p->pDev, &props, hf, &desc,
-                        (D3D12_RESOURCE_STATES)pResDesc->InitialResourceState,
+                        t12InitialState(p, (UINT32)pResDesc->InitialResourceState, props.Type),
                         pClear, &IID_ID3D12Resource, (void **)&r->pResource);
                     if (h)
                         h->pResource = r->pResource;
@@ -534,7 +589,7 @@ t12CreateHeapAndResourceCore(D3D12DDI_HDEVICE hDevice,
             rdesc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
             hr = ID3D12Device_CreateReservedResource(
                 p->pDev, &rdesc,
-                (D3D12_RESOURCE_STATES)pResDesc->InitialResourceState,
+                t12InitialState(p, (UINT32)pResDesc->InitialResourceState, D3D12_HEAP_TYPE_DEFAULT),
                 pClear, &IID_ID3D12Resource, (void **)&r->pResource);
             if (SUCCEEDED(hr) && r->pResource) {
                 r->TiledHost = TRUE;
@@ -567,7 +622,7 @@ t12CreateHeapAndResourceCore(D3D12DDI_HDEVICE hDevice,
             props.Type = D3D12_HEAP_TYPE_DEFAULT;
             hr = ID3D12Device_CreateCommittedResource(
                 p->pDev, &props, D3D12_HEAP_FLAG_NONE, &desc,
-                (D3D12_RESOURCE_STATES)pResDesc->InitialResourceState,
+                t12InitialState(p, (UINT32)pResDesc->InitialResourceState, props.Type),
                 pClear, &IID_ID3D12Resource, (void **)&r->pResource);
             TR_LOG_HR(hr, "12.CreateHeapAndResource(reserved->committed): res=%p type=%d "
                    "w=%llu h=%u fmt=%d mips=%u state=0x%x -> 0x%08lx",
@@ -583,7 +638,7 @@ t12CreateHeapAndResourceCore(D3D12DDI_HDEVICE hDevice,
             t12UseCpuLayout(p, r, pResDesc, &base->PlaceProps, &desc);
             hr = ID3D12Device_CreatePlacedResource(
                 p->pDev, base->pPlaceHeap, off, &desc,
-                (D3D12_RESOURCE_STATES)pResDesc->InitialResourceState,
+                t12InitialState(p, (UINT32)pResDesc->InitialResourceState, base->PlaceProps.Type),
                 pClear, &IID_ID3D12Resource, (void **)&r->pResource);
             TR_LOG_HR(hr, "12.CreateHeapAndResource(placed): type=%d w=%llu fmt=%d "
                    "off=%llu state=0x%x -> 0x%08lx",
@@ -603,7 +658,7 @@ t12CreateHeapAndResourceCore(D3D12DDI_HDEVICE hDevice,
         props.Type = D3D12_HEAP_TYPE_DEFAULT;
         hr = ID3D12Device_CreateCommittedResource(
             p->pDev, &props, D3D12_HEAP_FLAG_NONE, &desc,
-            (D3D12_RESOURCE_STATES)pResDesc->InitialResourceState,
+            t12InitialState(p, (UINT32)pResDesc->InitialResourceState, props.Type),
             pClear, &IID_ID3D12Resource, (void **)&r->pResource);
         TR_LOG("12.CreateHeapAndResource(placed): NO BACKING (base=%p "
                "heap=%p off=%llu) -- committed fallback, aliasing LOST "
