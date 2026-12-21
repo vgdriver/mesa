@@ -610,10 +610,9 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
         if (OPT12_AT(0062)) {
             D3D12DDI_D3D12_OPTIONS_DATA_0062 *o =
                 (D3D12DDI_D3D12_OPTIONS_DATA_0062 *)pArgs->pData;
-            CAP12_TODO("OPTIONS.VariableShadingRateTier",
+            CAP12_HOST("OPTIONS.VariableShadingRateTier",
                        o->VariableShadingRateTier, OPTIONS6,
-                       hc->options6.VariableShadingRateTier, 0,
-                       "pfnRSSetShadingRate(Image) not implemented");
+                       hc->options6.VariableShadingRateTier);
             CAP12_HOST("OPTIONS.PerPrimitiveShadingRateSupportedWithViewportIndexing",
                        o->PerPrimitiveShadingRateSupportedWithViewportIndexing,
                        OPTIONS6,

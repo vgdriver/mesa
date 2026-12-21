@@ -337,7 +337,7 @@ typedef struct TRITON12_LIST
      * recording entries do not QueryInterface per call.  IfaceTried marks
      * an index as resolved, NULL included.  A list records on one thread
      * at a time, so no lock. */
-    void                        *pIface[4];
+    void                        *pIface[5];
     UINT                         IfaceTried;
     PTRITON12_DEVICE             pDev;
     /* Recording-thread stamp, kept only under

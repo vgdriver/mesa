@@ -36,7 +36,7 @@ t12ListApiType(D3D12DDI_COMMAND_LIST_TYPE Type,
     return D3D12_COMMAND_LIST_TYPE_DIRECT;
 }
 
-enum { T12_LIST1, T12_LIST2, T12_LIST4, T12_LIST6 };
+enum { T12_LIST1, T12_LIST2, T12_LIST4, T12_LIST5, T12_LIST6 };
 
 static void *
 t12ListIface(PTRITON12_LIST l, UINT which)
@@ -45,6 +45,7 @@ t12ListIface(PTRITON12_LIST l, UINT which)
         &IID_ID3D12GraphicsCommandList1,
         &IID_ID3D12GraphicsCommandList2,
         &IID_ID3D12GraphicsCommandList4,
+        &IID_ID3D12GraphicsCommandList5,
         &IID_ID3D12GraphicsCommandList6,
     };
     if (!l || !l->pList)
@@ -1678,11 +1679,29 @@ t12DispatchRays(D3D12DDI_HCOMMANDLIST hList, const D3D12DDIARG_DISPATCH_RAYS_005
 static VOID APIENTRY
 t12RSSetShadingRate(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_SHADING_RATE_0062 Rate,
                     const D3D12DDI_SHADING_RATE_COMBINER_0062 *pCombiners)
-{ (void)hList; (void)Rate; (void)pCombiners; }
+{
+    ID3D12GraphicsCommandList5 *l5 = t12ListIface(t12List(hList), T12_LIST5);
+    if (!l5)
+        return;
+    D3D12_SHADING_RATE_COMBINER combiners[2];
+    if (pCombiners) {
+        combiners[0] = (D3D12_SHADING_RATE_COMBINER)pCombiners[0];
+        combiners[1] = (D3D12_SHADING_RATE_COMBINER)pCombiners[1];
+    }
+    ID3D12GraphicsCommandList5_RSSetShadingRate(
+        l5, (D3D12_SHADING_RATE)Rate, pCombiners ? combiners : NULL);
+}
 
 static VOID APIENTRY
 t12RSSetShadingRateImage(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HRESOURCE h)
-{ (void)hList; (void)h; }
+{
+    ID3D12GraphicsCommandList5 *l5 = t12ListIface(t12List(hList), T12_LIST5);
+    if (!l5)
+        return;
+    PTRITON12_RESOURCE r = (PTRITON12_RESOURCE)h.pDrvPrivate;
+    ID3D12GraphicsCommandList5_RSSetShadingRateImage(
+        l5, r ? r->pResource : NULL);
+}
 
 static SIZE_T APIENTRY
 t12CalcPrivateAddToStateObjectSize(D3D12DDI_HDEVICE hDevice,
