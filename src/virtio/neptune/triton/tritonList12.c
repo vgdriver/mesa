@@ -1603,15 +1603,108 @@ static VOID APIENTRY
 t12DestroyStateObject(D3D12DDI_HDEVICE hDevice, D3D12DDI_HSTATEOBJECT_0054 h)
 { (void)hDevice; (void)h; }
 
+static ID3D12Device5 *
+t12Dev5(PTRITON12_DEVICE p)
+{
+    if (!p || !p->pDev)
+        return NULL;
+    if (!p->pDev5)
+        ID3D12Device_QueryInterface(p->pDev, &IID_ID3D12Device5,
+                                    (void **)&p->pDev5);
+    return p->pDev5;
+}
+
+static BOOL
+t12ConvertAccelInputs(
+    const D3D12DDI_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0054 *src,
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *dst,
+    D3D12_RAYTRACING_GEOMETRY_DESC *stackGeoms,
+    UINT stackCap,
+    D3D12_RAYTRACING_GEOMETRY_DESC **heapGeomsOut)
+{
+    *heapGeomsOut = NULL;
+    memset(dst, 0, sizeof(*dst));
+    dst->Type = (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE)src->Type;
+    dst->Flags = (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS)src->Flags;
+    dst->NumDescs = src->NumDescs;
+    dst->DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+
+    if (src->Type == D3D12DDI_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
+        dst->InstanceDescs = src->InstanceDescs;
+        return TRUE;
+    }
+
+    if (!src->NumDescs)
+        return TRUE;
+
+    D3D12_RAYTRACING_GEOMETRY_DESC *geoms = stackGeoms;
+    if (src->NumDescs > stackCap) {
+        geoms = (D3D12_RAYTRACING_GEOMETRY_DESC *)HeapAlloc(
+            GetProcessHeap(), 0, src->NumDescs * sizeof(*geoms));
+        if (!geoms)
+            return FALSE;
+        *heapGeomsOut = geoms;
+    }
+
+    for (UINT i = 0; i < src->NumDescs; i++) {
+        const D3D12DDI_RAYTRACING_GEOMETRY_DESC_0054 *g =
+            (src->DescsLayout == D3D12DDI_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS)
+                ? src->ppGeometryDescs[i]
+                : &src->pGeometryDescs[i];
+        memset(&geoms[i], 0, sizeof(geoms[i]));
+        geoms[i].Type = (D3D12_RAYTRACING_GEOMETRY_TYPE)g->Type;
+        geoms[i].Flags = (D3D12_RAYTRACING_GEOMETRY_FLAGS)g->Flags;
+        if (g->Type == D3D12DDI_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) {
+            geoms[i].Triangles.Transform3x4 = g->Triangles.ColumnMajorTransform3x4;
+            geoms[i].Triangles.IndexFormat = g->Triangles.IndexFormat;
+            geoms[i].Triangles.VertexFormat = g->Triangles.VertexFormat;
+            geoms[i].Triangles.IndexCount = g->Triangles.IndexCount;
+            geoms[i].Triangles.VertexCount = g->Triangles.VertexCount;
+            geoms[i].Triangles.IndexBuffer = g->Triangles.IndexBuffer;
+            geoms[i].Triangles.VertexBuffer.StartAddress =
+                g->Triangles.VertexBuffer.StartAddress;
+            geoms[i].Triangles.VertexBuffer.StrideInBytes =
+                g->Triangles.VertexBuffer.StrideInBytes;
+        } else if (g->Type == D3D12DDI_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS) {
+            geoms[i].AABBs.AABBCount = g->AABBs.AABBCount;
+            geoms[i].AABBs.AABBs.StartAddress = g->AABBs.AABBs.StartAddress;
+            geoms[i].AABBs.AABBs.StrideInBytes = g->AABBs.AABBs.StrideInBytes;
+        }
+    }
+    dst->pGeometryDescs = geoms;
+    return TRUE;
+}
+
 static void APIENTRY
 t12GetRaytracingAccelerationStructurePrebuildInfo(
     D3D12DDI_HDEVICE hDevice,
     const D3D12DDI_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0054 *pInputs,
     D3D12DDI_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO_0054 *pInfo)
 {
-    (void)hDevice; (void)pInputs;
     if (pInfo)
         memset(pInfo, 0, sizeof(*pInfo));
+    PTRITON12_DEVICE p = triton12Device(hDevice);
+    ID3D12Device5 *d5 = t12Dev5(p);
+    if (!d5 || !pInputs || !pInfo)
+        return;
+
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs;
+    D3D12_RAYTRACING_GEOMETRY_DESC stackGeoms[16];
+    D3D12_RAYTRACING_GEOMETRY_DESC *heapGeoms = NULL;
+    if (!t12ConvertAccelInputs(pInputs, &inputs, stackGeoms,
+                               ARRAYSIZE(stackGeoms), &heapGeoms))
+        return;
+
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info;
+    memset(&info, 0, sizeof(info));
+    ID3D12Device5_GetRaytracingAccelerationStructurePrebuildInfo(d5, &inputs,
+                                                                 &info);
+    pInfo->ResultDataMaxSizeInBytes = info.ResultDataMaxSizeInBytes;
+    pInfo->ScratchDataSizeInBytes = info.ScratchDataSizeInBytes;
+    pInfo->UpdateScratchDataSizeInBytes = info.UpdateScratchDataSizeInBytes;
+
+    if (heapGeoms)
+        HeapFree(GetProcessHeap(), 0, heapGeoms);
 }
 
 static D3D12DDI_DRIVER_MATCHING_IDENTIFIER_STATUS APIENTRY
@@ -1658,17 +1751,86 @@ t12ExecuteMetaCommand(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HMETACOMMAND_0052 h,
 static VOID APIENTRY
 t12BuildRaytracingAccelerationStructure(D3D12DDI_HCOMMANDLIST hList,
     const D3D12DDIARG_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_0054 *pArgs)
-{ (void)hList; (void)pArgs; TR_STUB("12.BuildRaytracingAccelerationStructure"); }
+{
+    ID3D12GraphicsCommandList4 *l4 = t12ListIface(t12List(hList), T12_LIST4);
+    if (!l4 || !pArgs)
+        return;
+
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC desc;
+    D3D12_RAYTRACING_GEOMETRY_DESC stackGeoms[16];
+    D3D12_RAYTRACING_GEOMETRY_DESC *heapGeoms = NULL;
+    if (!t12ConvertAccelInputs(&pArgs->Inputs, &desc.Inputs, stackGeoms,
+                               ARRAYSIZE(stackGeoms), &heapGeoms))
+        return;
+    desc.DestAccelerationStructureData = pArgs->DestAccelerationStructureData;
+    desc.SourceAccelerationStructureData = pArgs->SourceAccelerationStructureData;
+    desc.ScratchAccelerationStructureData = pArgs->ScratchAccelerationStructureData;
+
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC stackPb[8];
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pb = NULL;
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *heapPb = NULL;
+    if (pArgs->NumPostbuildInfoDescs && pArgs->pPostbuildInfoDescs) {
+        if (pArgs->NumPostbuildInfoDescs <= ARRAYSIZE(stackPb)) {
+            pb = stackPb;
+        } else {
+            heapPb = (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *)
+                HeapAlloc(GetProcessHeap(), 0,
+                          pArgs->NumPostbuildInfoDescs * sizeof(*pb));
+            if (!heapPb) {
+                if (heapGeoms)
+                    HeapFree(GetProcessHeap(), 0, heapGeoms);
+                return;
+            }
+            pb = heapPb;
+        }
+        for (UINT i = 0; i < pArgs->NumPostbuildInfoDescs; i++) {
+            pb[i].DestBuffer = pArgs->pPostbuildInfoDescs[i].DestBuffer;
+            pb[i].InfoType =
+                (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE)
+                    pArgs->pPostbuildInfoDescs[i].InfoType;
+        }
+    }
+
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(
+        l4, &desc, pb ? pArgs->NumPostbuildInfoDescs : 0, pb);
+
+    if (heapPb)
+        HeapFree(GetProcessHeap(), 0, heapPb);
+    if (heapGeoms)
+        HeapFree(GetProcessHeap(), 0, heapGeoms);
+}
 
 static VOID APIENTRY
 t12EmitRaytracingAccelerationStructurePostbuildInfo(D3D12DDI_HCOMMANDLIST hList,
     const D3D12DDIARG_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_0054 *pArgs)
-{ (void)hList; (void)pArgs; TR_STUB("12.EmitRaytracingAccelerationStructurePostbuildInfo"); }
+{
+    ID3D12GraphicsCommandList4 *l4 = t12ListIface(t12List(hList), T12_LIST4);
+    if (!l4 || !pArgs)
+        return;
+
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC desc;
+    desc.DestBuffer = pArgs->Desc.DestBuffer;
+    desc.InfoType =
+        (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE)
+            pArgs->Desc.InfoType;
+    ID3D12GraphicsCommandList4_EmitRaytracingAccelerationStructurePostbuildInfo(
+        l4, &desc, pArgs->NumSourceAccelerationStructures,
+        pArgs->pSourceAccelerationStructureData);
+}
 
 static VOID APIENTRY
 t12CopyRaytracingAccelerationStructure(D3D12DDI_HCOMMANDLIST hList,
     const D3D12DDIARG_COPY_RAYTRACING_ACCELERATION_STRUCTURE_0054 *pArgs)
-{ (void)hList; (void)pArgs; TR_STUB("12.CopyRaytracingAccelerationStructure"); }
+{
+    ID3D12GraphicsCommandList4 *l4 = t12ListIface(t12List(hList), T12_LIST4);
+    if (!l4 || !pArgs)
+        return;
+
+    ID3D12GraphicsCommandList4_CopyRaytracingAccelerationStructure(
+        l4, pArgs->DestAccelerationStructureData,
+        pArgs->SourceAccelerationStructureData,
+        (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE)pArgs->Mode);
+}
 
 static VOID APIENTRY
 t12SetPipelineState1(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HSTATEOBJECT_0054 h)

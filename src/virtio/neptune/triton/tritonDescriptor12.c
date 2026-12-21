@@ -286,6 +286,11 @@ t12CreateShaderResourceView(D3D12DDI_HDEVICE hDevice,
             vd.TextureCube.ResourceMinLODClamp = pArgs->TexCube.ResourceMinLODClamp;
         }
         break;
+    case D3D12DDI_RD_RAYTRACING_ACCELERATION_STRUCTURE_0042:
+        vd.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+        vd.RaytracingAccelerationStructure.Location =
+            pArgs->RaytracingAccelerationStructure.Location;
+        break;
     case D3D12DDI_RD_TEXTURE2D:
     default:
         if (msaa) {

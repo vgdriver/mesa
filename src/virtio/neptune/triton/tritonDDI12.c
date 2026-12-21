@@ -128,6 +128,10 @@ triton12DestroyDevice(D3D12DDI_HDEVICE hDevice)
         ID3D12Device8_Release(p->pDev8);
         p->pDev8 = NULL;
     }
+    if (p->pDev5) {
+        ID3D12Device5_Release(p->pDev5);
+        p->pDev5 = NULL;
+    }
     if (p->pDev) {
         ID3D12Device_Release(p->pDev);
         p->pDev = NULL;
@@ -618,9 +622,8 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
         if (OPT12_AT(0054)) {
             D3D12DDI_D3D12_OPTIONS_DATA_0054 *o =
                 (D3D12DDI_D3D12_OPTIONS_DATA_0054 *)pArgs->pData;
-            CAP12_TODO("OPTIONS.RaytracingTier", o->RaytracingTier, OPTIONS5,
-                       hc->options5.RaytracingTier, 0,
-                       "state objects, acceleration structures and DispatchRays DDI not implemented");
+            CAP12_HOST("OPTIONS.RaytracingTier", o->RaytracingTier, OPTIONS5,
+                       hc->options5.RaytracingTier);
         }
         if (OPT12_AT(0062)) {
             D3D12DDI_D3D12_OPTIONS_DATA_0062 *o =
