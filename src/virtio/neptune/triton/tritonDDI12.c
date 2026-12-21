@@ -743,11 +743,10 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
             CAP12_HOST("SHADER.AtomicInt64OnGroupShared",
                        pCaps->AtomicInt64OnGroupShared, OPTIONS9,
                        hc->options9.AtomicInt64OnGroupSharedSupported);
-            CAP12_TODO("SHADER.DerivativesInMeshAndAmplificationShaders",
+            CAP12_HOST("SHADER.DerivativesInMeshAndAmplificationShaders",
                        pCaps->DerivativesInMeshAndAmplificationShaders,
                        OPTIONS9,
-                       hc->options9.DerivativesInMeshAndAmplificationShadersSupported,
-                       FALSE, "not validated against the host's mesh path");
+                       hc->options9.DerivativesInMeshAndAmplificationShadersSupported);
             /* The API encoding (D3D12_WAVE_MMA_TIER_1_0 = 10) does not
              * exist in D3D12DDI_WAVE_MMA_TIER, which encodes only
              * NOT_SUPPORTED and 0_5_EXPERIMENTAL: the host value cannot
