@@ -20,6 +20,67 @@
 #pragma GCC diagnostic ignored "-Wpointer-arith"
 
 /*
+ * ID3D12StateObjectProperties::GetShaderIdentifier (custom 32-byte transport)
+ */
+
+static inline bool
+npt_call_ID3D12StateObjectProperties_GetShaderIdentifier(struct npt_ring *ring,
+                                                         npt_object_id object_id,
+                                                         const WCHAR *pExportName,
+                                                         uint8_t out_id[32])
+{
+    uint8_t local_cmd_data[NPT_SUBMIT_LOCAL_CMD_SIZE];
+    void *cmd_data = local_cmd_data;
+    const size_t wstr_size = pExportName ? (npt_wcslen(pExportName) + 1) * sizeof(WCHAR) : 0;
+    size_t cmd_size = sizeof(struct npt_command_header) +
+                      npt_sizeof_array_count(wstr_size) +
+                      (wstr_size ? npt_sizeof_blob_array(pExportName, wstr_size) : 0);
+    if (cmd_size > sizeof(local_cmd_data)) {
+        cmd_data = malloc(cmd_size);
+        if (!cmd_data)
+            return false;
+    }
+    const size_t reply_size = sizeof(struct npt_reply_header) + sizeof(uint32_t) + 32;
+
+    struct npt_ring_submit_command submit;
+    struct npt_cs_encoder *enc = npt_ring_submit_command_init(ring, &submit, cmd_data, cmd_size, reply_size);
+    struct npt_command_header _hdr = {
+        .cmd_type = NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D12StateObjectProperties,
+                                 NPT_METHOD_ID3D12StateObjectProperties_GetShaderIdentifier),
+        .cmd_flags = NPT_CMD_FLAG_REPLY,
+        .object_id = object_id,
+        .cmd_size = (uint32_t)cmd_size,
+    };
+    npt_cs_encoder_write(enc, sizeof(_hdr), &_hdr, sizeof(_hdr));
+    npt_encode_array_count(enc, wstr_size);
+    if (wstr_size)
+        npt_encode_blob_array(enc, pExportName, wstr_size);
+    npt_ring_submit_command(ring, &submit);
+    if (cmd_data != local_cmd_data)
+        free(cmd_data);
+
+    bool found = false;
+    memset(out_id, 0, 32);
+    struct npt_cs_decoder *dec = npt_ring_get_command_reply(ring, &submit);
+    if (dec) {
+        struct npt_reply_header _reply;
+        npt_cs_decoder_read(dec, sizeof(_reply), &_reply, sizeof(_reply));
+        if (_reply.cmd_type == NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D12StateObjectProperties,
+                                            NPT_METHOD_ID3D12StateObjectProperties_GetShaderIdentifier)) {
+            uint32_t f = 0;
+            npt_decode_uint32_t(dec, &f);
+            npt_cs_decoder_read(dec, 32, out_id, 32);
+            found = (f != 0);
+        } else {
+            npt_log("ID3D12StateObjectProperties_GetShaderIdentifier reply mismatch: got 0x%08x",
+                    (unsigned)_reply.cmd_type);
+        }
+        npt_ring_free_command_reply(ring, &submit);
+    }
+    return found;
+}
+
+/*
  * ID3D12StateObjectProperties::GetShaderStackSize
  */
 

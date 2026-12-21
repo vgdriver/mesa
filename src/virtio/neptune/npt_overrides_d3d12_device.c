@@ -23,6 +23,7 @@
 
 #include "npt_com.h"
 #include "npt_d3d12_heap.h"
+#include "neptune-protocol/npt_protocol_guest_id3d12stateobjectproperties.h"
 #include "npt_device.h"
 #include "npt_env.h"
 #include "npt_overrides.h"
@@ -738,6 +739,19 @@ dev12_CheckFeatureSupport_override(void *self,
          Feature, pFeatureSupportData, FeatureSupportDataSize);
    }
    }
+}
+
+bool
+npt_d3d12_get_shader_identifier(void *props_wrapper,
+                                const WCHAR *export_name,
+                                uint8_t out_id[32])
+{
+   if (!props_wrapper || !export_name || !out_id)
+      return false;
+   return npt_call_ID3D12StateObjectProperties_GetShaderIdentifier(
+      npt_com_self_ring(props_wrapper),
+      npt_com_self_id(props_wrapper),
+      export_name, out_id);
 }
 
 /* ==========================================================================

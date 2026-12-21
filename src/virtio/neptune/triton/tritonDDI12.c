@@ -128,6 +128,10 @@ triton12DestroyDevice(D3D12DDI_HDEVICE hDevice)
         ID3D12Device8_Release(p->pDev8);
         p->pDev8 = NULL;
     }
+    if (p->pDev7) {
+        ID3D12Device7_Release(p->pDev7);
+        p->pDev7 = NULL;
+    }
     if (p->pDev5) {
         ID3D12Device5_Release(p->pDev5);
         p->pDev5 = NULL;

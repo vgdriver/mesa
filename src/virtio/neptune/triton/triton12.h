@@ -73,6 +73,7 @@ typedef struct TRITON12_DEVICE
      * npt_d3d12_create_device_internal. */
     ID3D12Device                *pDev;
     ID3D12Device5               *pDev5;
+    ID3D12Device7               *pDev7;
     ID3D12Device8               *pDev8;
     /* Host TiledResourcesTier (D3D12_OPTIONS on the inner device),
      * probed once at device create.  >= 1 means the host backs reserved

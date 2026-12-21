@@ -17,6 +17,10 @@
 
 #include "npt_env.h"
 
+extern bool npt_d3d12_get_shader_identifier(void *props_wrapper,
+                                            const WCHAR *export_name,
+                                            uint8_t out_id[32]);
+
 static void t12ListStampTid(PTRITON12_LIST l);
 
 static D3D12_COMMAND_LIST_TYPE
@@ -1588,20 +1592,19 @@ static VOID APIENTRY
 t12DestroySchedulingGroup(D3D12DDI_HDEVICE hDevice, D3D12DDI_HSCHEDULINGGROUP_0050 h)
 { (void)hDevice; (void)h; }
 
-static SIZE_T APIENTRY
-t12CalcPrivateStateObjectSize(D3D12DDI_HDEVICE hDevice,
-                              const D3D12DDIARG_CREATE_STATE_OBJECT_0054 *pArgs)
-{ (void)hDevice; (void)pArgs; return 0; }
+typedef struct TRITON12_SHADER_ID_ENTRY {
+    WCHAR *name;
+    uint8_t id[32];
+} TRITON12_SHADER_ID_ENTRY;
 
-static HRESULT APIENTRY
-t12CreateStateObject(D3D12DDI_HDEVICE hDevice,
-                     const D3D12DDIARG_CREATE_STATE_OBJECT_0054 *pArgs,
-                     D3D12DDI_HSTATEOBJECT_0054 h, D3D12DDI_HRTSTATEOBJECT_0054 hRT)
-{ (void)hDevice; (void)pArgs; (void)h; (void)hRT; return E_NOTIMPL; }
-
-static VOID APIENTRY
-t12DestroyStateObject(D3D12DDI_HDEVICE hDevice, D3D12DDI_HSTATEOBJECT_0054 h)
-{ (void)hDevice; (void)h; }
+typedef struct TRITON12_STATE_OBJECT {
+    ID3D12StateObject *pStateObj;
+    ID3D12StateObjectProperties *pProps;
+    SRWLOCK IdLock;
+    TRITON12_SHADER_ID_ENTRY *Ids;
+    UINT NumIds;
+    UINT CapIds;
+} TRITON12_STATE_OBJECT;
 
 static ID3D12Device5 *
 t12Dev5(PTRITON12_DEVICE p)
@@ -1612,6 +1615,401 @@ t12Dev5(PTRITON12_DEVICE p)
         ID3D12Device_QueryInterface(p->pDev, &IID_ID3D12Device5,
                                     (void **)&p->pDev5);
     return p->pDev5;
+}
+
+static ID3D12Device7 *
+t12Dev7(PTRITON12_DEVICE p)
+{
+    if (!p || !p->pDev)
+        return NULL;
+    if (!p->pDev7)
+        ID3D12Device_QueryInterface(p->pDev, &IID_ID3D12Device7,
+                                    (void **)&p->pDev7);
+    return p->pDev7;
+}
+
+typedef struct T12_SO_ALLOC {
+    void **ptrs;
+    UINT count;
+    UINT cap;
+} T12_SO_ALLOC;
+
+static void *
+t12SoAlloc(T12_SO_ALLOC *a, size_t sz)
+{
+    void *p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sz ? sz : 1);
+    if (!p)
+        return NULL;
+    if (a->count == a->cap) {
+        UINT nc = a->cap ? a->cap * 2 : 32;
+        void **np = a->ptrs
+            ? (void **)HeapReAlloc(GetProcessHeap(), 0, a->ptrs, nc * sizeof(void *))
+            : (void **)HeapAlloc(GetProcessHeap(), 0, nc * sizeof(void *));
+        if (!np) {
+            HeapFree(GetProcessHeap(), 0, p);
+            return NULL;
+        }
+        a->ptrs = np;
+        a->cap = nc;
+    }
+    a->ptrs[a->count++] = p;
+    return p;
+}
+
+static void
+t12SoFreeAll(T12_SO_ALLOC *a)
+{
+    for (UINT i = 0; i < a->count; i++)
+        HeapFree(GetProcessHeap(), 0, a->ptrs[i]);
+    if (a->ptrs)
+        HeapFree(GetProcessHeap(), 0, a->ptrs);
+    a->ptrs = NULL;
+    a->count = 0;
+    a->cap = 0;
+}
+
+static D3D12_EXPORT_DESC *
+t12ConvertExports(T12_SO_ALLOC *a, UINT num, const D3D12DDI_EXPORT_DESC_0054 *src)
+{
+    if (!num || !src)
+        return NULL;
+    D3D12_EXPORT_DESC *dst = (D3D12_EXPORT_DESC *)t12SoAlloc(a, num * sizeof(*dst));
+    if (!dst)
+        return NULL;
+    for (UINT i = 0; i < num; i++) {
+        dst[i].Name = src[i].Name;
+        dst[i].ExportToRename = src[i].ExportToRename;
+        dst[i].Flags = (D3D12_EXPORT_FLAGS)src[i].Flags;
+    }
+    return dst;
+}
+
+static BOOL
+t12ConvertOneSubobject(T12_SO_ALLOC *a,
+                       const D3D12DDI_STATE_SUBOBJECT_0054 *src,
+                       D3D12_STATE_SUBOBJECT *dst)
+{
+    memset(dst, 0, sizeof(*dst));
+    switch (src->Type) {
+    case D3D12DDI_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG: {
+        const D3D12DDI_STATE_OBJECT_CONFIG_0054 *s =
+            (const D3D12DDI_STATE_OBJECT_CONFIG_0054 *)src->pDesc;
+        D3D12_STATE_OBJECT_CONFIG *d =
+            (D3D12_STATE_OBJECT_CONFIG *)t12SoAlloc(a, sizeof(*d));
+        if (!d) return FALSE;
+        d->Flags = (D3D12_STATE_OBJECT_FLAGS)s->Flags;
+        dst->Type = D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG;
+        dst->pDesc = d;
+        return TRUE;
+    }
+    case D3D12DDI_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE: {
+        const D3D12DDI_GLOBAL_ROOT_SIGNATURE_0054 *s =
+            (const D3D12DDI_GLOBAL_ROOT_SIGNATURE_0054 *)src->pDesc;
+        D3D12_GLOBAL_ROOT_SIGNATURE *d =
+            (D3D12_GLOBAL_ROOT_SIGNATURE *)t12SoAlloc(a, sizeof(*d));
+        if (!d) return FALSE;
+        d->pGlobalRootSignature = triton12RootSig(s->hGlobalRootSignature);
+        dst->Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+        dst->pDesc = d;
+        return TRUE;
+    }
+    case D3D12DDI_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE: {
+        const D3D12DDI_LOCAL_ROOT_SIGNATURE_0054 *s =
+            (const D3D12DDI_LOCAL_ROOT_SIGNATURE_0054 *)src->pDesc;
+        D3D12_LOCAL_ROOT_SIGNATURE *d =
+            (D3D12_LOCAL_ROOT_SIGNATURE *)t12SoAlloc(a, sizeof(*d));
+        if (!d) return FALSE;
+        d->pLocalRootSignature = triton12RootSig(s->hLocalRootSignature);
+        dst->Type = D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE;
+        dst->pDesc = d;
+        return TRUE;
+    }
+    case D3D12DDI_STATE_SUBOBJECT_TYPE_NODE_MASK: {
+        const D3D12DDI_NODE_MASK_0054 *s =
+            (const D3D12DDI_NODE_MASK_0054 *)src->pDesc;
+        D3D12_NODE_MASK *d = (D3D12_NODE_MASK *)t12SoAlloc(a, sizeof(*d));
+        if (!d) return FALSE;
+        d->NodeMask = s->NodeMask;
+        dst->Type = D3D12_STATE_SUBOBJECT_TYPE_NODE_MASK;
+        dst->pDesc = d;
+        return TRUE;
+    }
+    case D3D12DDI_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY: {
+        const D3D12DDI_DXIL_LIBRARY_DESC_0054 *s =
+            (const D3D12DDI_DXIL_LIBRARY_DESC_0054 *)src->pDesc;
+        D3D12_DXIL_LIBRARY_DESC *d =
+            (D3D12_DXIL_LIBRARY_DESC *)t12SoAlloc(a, sizeof(*d));
+        if (!d) return FALSE;
+        const UINT *tok = s->pDXILLibrary;
+        if (tok && tok[0] == 0x43425844u /* 'DXBC' */) {
+            d->DXILLibrary.pShaderBytecode = tok;
+            d->DXILLibrary.BytecodeLength = tok[6];
+        } else if (tok && tok[2] == 0x4C495844u /* 'DXIL' */) {
+            SIZE_T cbPart = (SIZE_T)tok[1] * sizeof(UINT);
+            SIZE_T cbPad = (cbPart + 3) & ~(SIZE_T)3;
+            SIZE_T cb = 36 + 8 + cbPad;
+            unsigned char *c = (unsigned char *)t12SoAlloc(a, cb);
+            if (!c) return FALSE;
+            memset(c, 0, cb);
+            *(UINT *)(c + 0) = 0x43425844u;      /* 'DXBC' */
+            *(USHORT *)(c + 20) = 1;             /* MajorVersion */
+            *(UINT *)(c + 24) = (UINT)cb;        /* ContainerSizeInBytes */
+            *(UINT *)(c + 28) = 1;               /* PartCount */
+            *(UINT *)(c + 32) = 36;              /* PartOffset[0] */
+            *(UINT *)(c + 36) = 0x4C495844u;     /* 'DXIL' */
+            *(UINT *)(c + 40) = (UINT)cbPart;
+            memcpy(c + 44, tok, cbPart);
+            d->DXILLibrary.pShaderBytecode = c;
+            d->DXILLibrary.BytecodeLength = cb;
+        } else {
+            d->DXILLibrary.pShaderBytecode = NULL;
+            d->DXILLibrary.BytecodeLength = 0;
+        }
+        d->NumExports = s->NumExports;
+        d->pExports = t12ConvertExports(a, s->NumExports, s->pExports);
+        dst->Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        dst->pDesc = d;
+        return TRUE;
+    }
+    case D3D12DDI_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION: {
+        const D3D12DDI_EXISTING_COLLECTION_DESC_0054 *s =
+            (const D3D12DDI_EXISTING_COLLECTION_DESC_0054 *)src->pDesc;
+        D3D12_EXISTING_COLLECTION_DESC *d =
+            (D3D12_EXISTING_COLLECTION_DESC *)t12SoAlloc(a, sizeof(*d));
+        if (!d) return FALSE;
+        TRITON12_STATE_OBJECT *so =
+            (TRITON12_STATE_OBJECT *)s->hExistingCollection.pDrvPrivate;
+        d->pExistingCollection = so ? so->pStateObj : NULL;
+        d->NumExports = s->NumExports;
+        d->pExports = t12ConvertExports(a, s->NumExports, s->pExports);
+        dst->Type = D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION;
+        dst->pDesc = d;
+        return TRUE;
+    }
+    case D3D12DDI_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG: {
+        const D3D12DDI_RAYTRACING_SHADER_CONFIG_0054 *s =
+            (const D3D12DDI_RAYTRACING_SHADER_CONFIG_0054 *)src->pDesc;
+        D3D12_RAYTRACING_SHADER_CONFIG *d =
+            (D3D12_RAYTRACING_SHADER_CONFIG *)t12SoAlloc(a, sizeof(*d));
+        if (!d) return FALSE;
+        d->MaxPayloadSizeInBytes = s->MaxPayloadSizeInBytes;
+        d->MaxAttributeSizeInBytes = s->MaxAttributeSizeInBytes;
+        dst->Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+        dst->pDesc = d;
+        return TRUE;
+    }
+    case D3D12DDI_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG: {
+        const D3D12DDI_RAYTRACING_PIPELINE_CONFIG_0075 *s =
+            (const D3D12DDI_RAYTRACING_PIPELINE_CONFIG_0075 *)src->pDesc;
+        if (s->Flags != D3D12DDI_RAYTRACING_PIPELINE_FLAG_NONE) {
+            D3D12_RAYTRACING_PIPELINE_CONFIG1 *d =
+                (D3D12_RAYTRACING_PIPELINE_CONFIG1 *)t12SoAlloc(a, sizeof(*d));
+            if (!d) return FALSE;
+            d->MaxTraceRecursionDepth = s->MaxTraceRecursionDepth;
+            d->Flags = (D3D12_RAYTRACING_PIPELINE_FLAGS)s->Flags;
+            dst->Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1;
+            dst->pDesc = d;
+        } else {
+            D3D12_RAYTRACING_PIPELINE_CONFIG *d =
+                (D3D12_RAYTRACING_PIPELINE_CONFIG *)t12SoAlloc(a, sizeof(*d));
+            if (!d) return FALSE;
+            d->MaxTraceRecursionDepth = s->MaxTraceRecursionDepth;
+            dst->Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+            dst->pDesc = d;
+        }
+        return TRUE;
+    }
+    case D3D12DDI_STATE_SUBOBJECT_TYPE_HIT_GROUP: {
+        const D3D12DDI_HIT_GROUP_DESC_0054 *s =
+            (const D3D12DDI_HIT_GROUP_DESC_0054 *)src->pDesc;
+        D3D12_HIT_GROUP_DESC *d =
+            (D3D12_HIT_GROUP_DESC *)t12SoAlloc(a, sizeof(*d));
+        if (!d) return FALSE;
+        d->HitGroupExport = s->HitGroupExport;
+        d->Type = (D3D12_HIT_GROUP_TYPE)s->Type;
+        d->AnyHitShaderImport = s->AnyHitShaderImport;
+        d->ClosestHitShaderImport = s->ClosestHitShaderImport;
+        d->IntersectionShaderImport = s->IntersectionShaderImport;
+        dst->Type = D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP;
+        dst->pDesc = d;
+        return TRUE;
+    }
+    default:
+        return FALSE;
+    }
+}
+
+static D3D12_STATE_SUBOBJECT *
+t12ConvertStateSubobjects(T12_SO_ALLOC *a,
+                          UINT numDdi,
+                          const D3D12DDI_STATE_SUBOBJECT_0054 *ddiSubs,
+                          UINT *numApiOut)
+{
+    *numApiOut = 0;
+    if (!numDdi || !ddiSubs)
+        return NULL;
+
+    /* Count total API subobjects: non-summary subobjects + one association per
+     * (summary node, associated subobject). */
+    UINT total = 0;
+    for (UINT i = 0; i < numDdi; i++) {
+        if (ddiSubs[i].Type == D3D12DDI_STATE_SUBOBJECT_TYPE_SHADER_EXPORT_SUMMARY) {
+            const D3D12DDI_FUNCTION_SUMMARY_0054 *sum =
+                (const D3D12DDI_FUNCTION_SUMMARY_0054 *)ddiSubs[i].pDesc;
+            if (sum && sum->pSummaries) {
+                for (UINT j = 0; j < sum->NumExportedFunctions; j++)
+                    total += sum->pSummaries[j].NumAssociatedSubobjects;
+            }
+        } else {
+            total++;
+        }
+    }
+    if (!total)
+        return NULL;
+
+    D3D12_STATE_SUBOBJECT *apiSubs =
+        (D3D12_STATE_SUBOBJECT *)t12SoAlloc(a, total * sizeof(*apiSubs));
+    INT *ddiToApiIdx = (INT *)t12SoAlloc(a, numDdi * sizeof(INT));
+    if (!apiSubs || !ddiToApiIdx)
+        return NULL;
+
+    UINT out = 0;
+    for (UINT i = 0; i < numDdi; i++) {
+        ddiToApiIdx[i] = -1;
+        if (ddiSubs[i].Type == D3D12DDI_STATE_SUBOBJECT_TYPE_SHADER_EXPORT_SUMMARY)
+            continue;
+        if (t12ConvertOneSubobject(a, &ddiSubs[i], &apiSubs[out])) {
+            ddiToApiIdx[i] = (INT)out;
+            out++;
+        }
+    }
+
+    for (UINT i = 0; i < numDdi; i++) {
+        if (ddiSubs[i].Type != D3D12DDI_STATE_SUBOBJECT_TYPE_SHADER_EXPORT_SUMMARY)
+            continue;
+        const D3D12DDI_FUNCTION_SUMMARY_0054 *sum =
+            (const D3D12DDI_FUNCTION_SUMMARY_0054 *)ddiSubs[i].pDesc;
+        if (!sum || !sum->pSummaries)
+            continue;
+        for (UINT j = 0; j < sum->NumExportedFunctions; j++) {
+            const D3D12DDI_FUNCTION_SUMMARY_NODE_0054 *node = &sum->pSummaries[j];
+            if (!node->NumAssociatedSubobjects || !node->ppAssociatedSubobjects)
+                continue;
+            const WCHAR *expName =
+                node->ExportNameUnmangled ? node->ExportNameUnmangled
+                                          : node->ExportNameMangled;
+            if (!expName)
+                continue;
+            for (UINT k = 0; k < node->NumAssociatedSubobjects; k++) {
+                const D3D12DDI_STATE_SUBOBJECT_0054 *assoc =
+                    node->ppAssociatedSubobjects[k];
+                if (!assoc)
+                    continue;
+                D3D12_STATE_SUBOBJECT *target = NULL;
+                for (UINT m = 0; m < numDdi; m++) {
+                    if (&ddiSubs[m] == assoc && ddiToApiIdx[m] >= 0) {
+                        target = &apiSubs[ddiToApiIdx[m]];
+                        break;
+                    }
+                }
+                if (!target) {
+                    target = (D3D12_STATE_SUBOBJECT *)t12SoAlloc(a, sizeof(*target));
+                    if (!target || !t12ConvertOneSubobject(a, assoc, target))
+                        continue;
+                }
+                D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION *s2e =
+                    (D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION *)t12SoAlloc(
+                        a, sizeof(*s2e));
+                LPCWSTR *expArr = (LPCWSTR *)t12SoAlloc(a, sizeof(LPCWSTR));
+                if (!s2e || !expArr)
+                    continue;
+                expArr[0] = expName;
+                s2e->pSubobjectToAssociate = target;
+                s2e->NumExports = 1;
+                s2e->pExports = expArr;
+                apiSubs[out].Type =
+                    D3D12_STATE_SUBOBJECT_TYPE_SUBOBJECT_TO_EXPORTS_ASSOCIATION;
+                apiSubs[out].pDesc = s2e;
+                out++;
+            }
+        }
+    }
+
+    *numApiOut = out;
+    return apiSubs;
+}
+
+static SIZE_T APIENTRY
+t12CalcPrivateStateObjectSize(D3D12DDI_HDEVICE hDevice,
+                              const D3D12DDIARG_CREATE_STATE_OBJECT_0054 *pArgs)
+{
+    (void)hDevice;
+    (void)pArgs;
+    return sizeof(TRITON12_STATE_OBJECT);
+}
+
+static HRESULT APIENTRY
+t12CreateStateObject(D3D12DDI_HDEVICE hDevice,
+                     const D3D12DDIARG_CREATE_STATE_OBJECT_0054 *pArgs,
+                     D3D12DDI_HSTATEOBJECT_0054 h, D3D12DDI_HRTSTATEOBJECT_0054 hRT)
+{
+    (void)hRT;
+    PTRITON12_DEVICE p = triton12Device(hDevice);
+    ID3D12Device5 *d5 = t12Dev5(p);
+    TRITON12_STATE_OBJECT *so = (TRITON12_STATE_OBJECT *)h.pDrvPrivate;
+    if (!d5 || !pArgs || !so)
+        return E_INVALIDARG;
+
+    memset(so, 0, sizeof(*so));
+    InitializeSRWLock(&so->IdLock);
+
+    T12_SO_ALLOC alloc = { 0 };
+    UINT numApi = 0;
+    D3D12_STATE_SUBOBJECT *apiSubs = t12ConvertStateSubobjects(
+        &alloc, pArgs->NumSubobjects, pArgs->pSubobjects, &numApi);
+
+    D3D12_STATE_OBJECT_DESC desc;
+    desc.Type = (D3D12_STATE_OBJECT_TYPE)pArgs->Type;
+    desc.NumSubobjects = numApi;
+    desc.pSubobjects = apiSubs;
+
+    HRESULT hr = ID3D12Device5_CreateStateObject(
+        d5, &desc, &IID_ID3D12StateObject, (void **)&so->pStateObj);
+    t12SoFreeAll(&alloc);
+
+    if (SUCCEEDED(hr) && so->pStateObj) {
+        ID3D12StateObject_QueryInterface(
+            so->pStateObj, &IID_ID3D12StateObjectProperties,
+            (void **)&so->pProps);
+    }
+    return hr;
+}
+
+static VOID APIENTRY
+t12DestroyStateObject(D3D12DDI_HDEVICE hDevice, D3D12DDI_HSTATEOBJECT_0054 h)
+{
+    (void)hDevice;
+    TRITON12_STATE_OBJECT *so = (TRITON12_STATE_OBJECT *)h.pDrvPrivate;
+    if (!so)
+        return;
+    if (so->Ids) {
+        for (UINT i = 0; i < so->NumIds; i++) {
+            if (so->Ids[i].name)
+                HeapFree(GetProcessHeap(), 0, so->Ids[i].name);
+        }
+        HeapFree(GetProcessHeap(), 0, so->Ids);
+        so->Ids = NULL;
+    }
+    so->NumIds = 0;
+    so->CapIds = 0;
+    if (so->pProps) {
+        ID3D12StateObjectProperties_Release(so->pProps);
+        so->pProps = NULL;
+    }
+    if (so->pStateObj) {
+        ID3D12StateObject_Release(so->pStateObj);
+        so->pStateObj = NULL;
+    }
 }
 
 static BOOL
@@ -1718,19 +2116,88 @@ t12CheckDriverMatchingIdentifier(D3D12DDI_HDEVICE hDevice,
 
 static void *APIENTRY
 t12GetShaderIdentifier(D3D12DDI_HSTATEOBJECT_0054 h, LPCWSTR pName)
-{ (void)h; (void)pName; return NULL; }
+{
+    TRITON12_STATE_OBJECT *so = (TRITON12_STATE_OBJECT *)h.pDrvPrivate;
+    if (!so || !so->pProps || !pName)
+        return NULL;
+
+    AcquireSRWLockShared(&so->IdLock);
+    for (UINT i = 0; i < so->NumIds; i++) {
+        if (so->Ids[i].name && wcscmp(so->Ids[i].name, pName) == 0) {
+            void *ret = so->Ids[i].id;
+            ReleaseSRWLockShared(&so->IdLock);
+            return ret;
+        }
+    }
+    ReleaseSRWLockShared(&so->IdLock);
+
+    uint8_t id_buf[32];
+    if (!npt_d3d12_get_shader_identifier(so->pProps, pName, id_buf)) {
+        fprintf(stderr, "triton: GetShaderIdentifier(%ls) failed (pProps=%p)\n", pName, so->pProps);
+        return NULL;
+    }
+
+    AcquireSRWLockExclusive(&so->IdLock);
+    for (UINT i = 0; i < so->NumIds; i++) {
+        if (so->Ids[i].name && wcscmp(so->Ids[i].name, pName) == 0) {
+            void *ret = so->Ids[i].id;
+            ReleaseSRWLockExclusive(&so->IdLock);
+            return ret;
+        }
+    }
+    if (so->NumIds == so->CapIds) {
+        UINT nc = so->CapIds ? so->CapIds * 2 : 16;
+        TRITON12_SHADER_ID_ENTRY *ne = so->Ids
+            ? (TRITON12_SHADER_ID_ENTRY *)HeapReAlloc(
+                  GetProcessHeap(), 0, so->Ids, nc * sizeof(*ne))
+            : (TRITON12_SHADER_ID_ENTRY *)HeapAlloc(
+                  GetProcessHeap(), 0, nc * sizeof(*ne));
+        if (!ne) {
+            ReleaseSRWLockExclusive(&so->IdLock);
+            return NULL;
+        }
+        so->Ids = ne;
+        so->CapIds = nc;
+    }
+    size_t nlen = (wcslen(pName) + 1) * sizeof(WCHAR);
+    WCHAR *copy = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, nlen);
+    if (!copy) {
+        ReleaseSRWLockExclusive(&so->IdLock);
+        return NULL;
+    }
+    memcpy(copy, pName, nlen);
+    TRITON12_SHADER_ID_ENTRY *e = &so->Ids[so->NumIds++];
+    e->name = copy;
+    memcpy(e->id, id_buf, sizeof(e->id));
+    ReleaseSRWLockExclusive(&so->IdLock);
+    return e->id;
+}
 
 static UINT APIENTRY
 t12GetShaderStackSize(D3D12DDI_HSTATEOBJECT_0054 h, LPCWSTR pName)
-{ (void)h; (void)pName; return 0; }
+{
+    TRITON12_STATE_OBJECT *so = (TRITON12_STATE_OBJECT *)h.pDrvPrivate;
+    if (!so || !so->pProps)
+        return 0;
+    return (UINT)ID3D12StateObjectProperties_GetShaderStackSize(so->pProps, pName);
+}
 
 static UINT APIENTRY
 t12GetPipelineStackSize(D3D12DDI_HSTATEOBJECT_0054 h)
-{ (void)h; return 0; }
+{
+    TRITON12_STATE_OBJECT *so = (TRITON12_STATE_OBJECT *)h.pDrvPrivate;
+    if (!so || !so->pProps)
+        return 0;
+    return (UINT)ID3D12StateObjectProperties_GetPipelineStackSize(so->pProps);
+}
 
 static void APIENTRY
 t12SetPipelineStackSize(D3D12DDI_HSTATEOBJECT_0054 h, UINT size)
-{ (void)h; (void)size; }
+{
+    TRITON12_STATE_OBJECT *so = (TRITON12_STATE_OBJECT *)h.pDrvPrivate;
+    if (so && so->pProps)
+        ID3D12StateObjectProperties_SetPipelineStackSize(so->pProps, size);
+}
 
 static void APIENTRY
 t12SetBackgroundProcessingMode(D3D12DDI_HDEVICE hDevice,
@@ -1834,11 +2301,39 @@ t12CopyRaytracingAccelerationStructure(D3D12DDI_HCOMMANDLIST hList,
 
 static VOID APIENTRY
 t12SetPipelineState1(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HSTATEOBJECT_0054 h)
-{ (void)hList; (void)h; TR_STUB("12.SetPipelineState1"); }
+{
+    ID3D12GraphicsCommandList4 *l4 = t12ListIface(t12List(hList), T12_LIST4);
+    if (!l4)
+        return;
+    TRITON12_STATE_OBJECT *so = (TRITON12_STATE_OBJECT *)h.pDrvPrivate;
+    ID3D12GraphicsCommandList4_SetPipelineState1(l4, so ? so->pStateObj : NULL);
+}
 
 static VOID APIENTRY
 t12DispatchRays(D3D12DDI_HCOMMANDLIST hList, const D3D12DDIARG_DISPATCH_RAYS_0054 *pArgs)
-{ (void)hList; (void)pArgs; TR_STUB("12.DispatchRays"); }
+{
+    ID3D12GraphicsCommandList4 *l4 = t12ListIface(t12List(hList), T12_LIST4);
+    if (!l4 || !pArgs)
+        return;
+    D3D12_DISPATCH_RAYS_DESC desc;
+    desc.RayGenerationShaderRecord.StartAddress =
+        pArgs->RayGenerationShaderRecord.StartAddress;
+    desc.RayGenerationShaderRecord.SizeInBytes =
+        pArgs->RayGenerationShaderRecord.SizeInBytes;
+    desc.MissShaderTable.StartAddress = pArgs->MissShaderTable.StartAddress;
+    desc.MissShaderTable.SizeInBytes = pArgs->MissShaderTable.SizeInBytes;
+    desc.MissShaderTable.StrideInBytes = pArgs->MissShaderTable.StrideInBytes;
+    desc.HitGroupTable.StartAddress = pArgs->HitGroupTable.StartAddress;
+    desc.HitGroupTable.SizeInBytes = pArgs->HitGroupTable.SizeInBytes;
+    desc.HitGroupTable.StrideInBytes = pArgs->HitGroupTable.StrideInBytes;
+    desc.CallableShaderTable.StartAddress = pArgs->CallableShaderTable.StartAddress;
+    desc.CallableShaderTable.SizeInBytes = pArgs->CallableShaderTable.SizeInBytes;
+    desc.CallableShaderTable.StrideInBytes = pArgs->CallableShaderTable.StrideInBytes;
+    desc.Width = pArgs->Width;
+    desc.Height = pArgs->Height;
+    desc.Depth = pArgs->Depth;
+    ID3D12GraphicsCommandList4_DispatchRays(l4, &desc);
+}
 
 static VOID APIENTRY
 t12RSSetShadingRate(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_SHADING_RATE_0062 Rate,
@@ -1870,13 +2365,54 @@ t12RSSetShadingRateImage(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HRESOURCE h)
 static SIZE_T APIENTRY
 t12CalcPrivateAddToStateObjectSize(D3D12DDI_HDEVICE hDevice,
                                    const D3D12DDIARG_ADD_TO_STATE_OBJECT_0072 *pArgs)
-{ (void)hDevice; (void)pArgs; return 0; }
+{
+    (void)hDevice;
+    (void)pArgs;
+    return sizeof(TRITON12_STATE_OBJECT);
+}
 
 static HRESULT APIENTRY
 t12AddToStateObject(D3D12DDI_HDEVICE hDevice,
                     const D3D12DDIARG_ADD_TO_STATE_OBJECT_0072 *pArgs,
                     D3D12DDI_HSTATEOBJECT_0054 h, D3D12DDI_HRTSTATEOBJECT_0054 hRT)
-{ (void)hDevice; (void)pArgs; (void)h; (void)hRT; return E_NOTIMPL; }
+{
+    (void)hRT;
+    PTRITON12_DEVICE p = triton12Device(hDevice);
+    ID3D12Device7 *d7 = t12Dev7(p);
+    TRITON12_STATE_OBJECT *so = (TRITON12_STATE_OBJECT *)h.pDrvPrivate;
+    if (!d7 || !pArgs || !so)
+        return E_INVALIDARG;
+
+    TRITON12_STATE_OBJECT *base =
+        (TRITON12_STATE_OBJECT *)pArgs->StateObjectToGrowFrom.pDrvPrivate;
+    if (!base || !base->pStateObj)
+        return E_INVALIDARG;
+
+    memset(so, 0, sizeof(*so));
+    InitializeSRWLock(&so->IdLock);
+
+    T12_SO_ALLOC alloc = { 0 };
+    UINT numApi = 0;
+    D3D12_STATE_SUBOBJECT *apiSubs = t12ConvertStateSubobjects(
+        &alloc, pArgs->NumSubobjects, pArgs->pSubobjects, &numApi);
+
+    D3D12_STATE_OBJECT_DESC desc;
+    desc.Type = (D3D12_STATE_OBJECT_TYPE)pArgs->Type;
+    desc.NumSubobjects = numApi;
+    desc.pSubobjects = apiSubs;
+
+    HRESULT hr = ID3D12Device7_AddToStateObject(
+        d7, &desc, base->pStateObj, &IID_ID3D12StateObject,
+        (void **)&so->pStateObj);
+    t12SoFreeAll(&alloc);
+
+    if (SUCCEEDED(hr) && so->pStateObj) {
+        ID3D12StateObject_QueryInterface(
+            so->pStateObj, &IID_ID3D12StateObjectProperties,
+            (void **)&so->pProps);
+    }
+    return hr;
+}
 
 static void APIENTRY
 t12SetBackgroundProcessingMode0063(D3D12DDI_HDEVICE hDevice,
