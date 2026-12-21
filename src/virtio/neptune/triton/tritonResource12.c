@@ -327,12 +327,50 @@ t12InitialState(PTRITON12_DEVICE p, UINT32 rawState, D3D12_HEAP_TYPE heapType)
     }
 }
 
+static ID3D12Device8 *
+t12Dev8(PTRITON12_DEVICE p)
+{
+    if (!p || !p->pDev)
+        return NULL;
+    if (!p->pDev8)
+        ID3D12Device_QueryInterface(p->pDev, &IID_ID3D12Device8,
+                                    (void **)&p->pDev8);
+    return p->pDev8;
+}
+
+static BOOL
+t12IsSamplerFeedbackDesc(const D3D12_RESOURCE_DESC *desc,
+                         const D3D12DDI_MIP_REGION_0075 *mipRegion)
+{
+    if (mipRegion &&
+        (mipRegion->Width || mipRegion->Height || mipRegion->Depth))
+        return TRUE;
+    return desc &&
+           (desc->Format == DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE ||
+            desc->Format == DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE);
+}
+
+static void
+t12ToDesc1(const D3D12_RESOURCE_DESC *desc,
+           const D3D12DDI_MIP_REGION_0075 *mipRegion,
+           D3D12_RESOURCE_DESC1 *out)
+{
+    memset(out, 0, sizeof(*out));
+    memcpy(out, desc, sizeof(*desc));
+    if (mipRegion) {
+        out->SamplerFeedbackMipRegion.Width = mipRegion->Width;
+        out->SamplerFeedbackMipRegion.Height = mipRegion->Height;
+        out->SamplerFeedbackMipRegion.Depth = mipRegion->Depth;
+    }
+}
+
 static HRESULT APIENTRY
-t12CreateHeapAndResourceCore(D3D12DDI_HDEVICE hDevice,
+t12CreateHeapAndResourceCoreEx(D3D12DDI_HDEVICE hDevice,
                          const D3D12DDIARG_CREATEHEAP_0001 *pHeapDesc,
                          D3D12DDI_HHEAP hHeap,
                          D3D12DDI_HRTRESOURCE hRTResource,
                          const D3D12DDIARG_CREATERESOURCE_0003 *pResDesc,
+                         const D3D12DDI_MIP_REGION_0075 *pMipRegion,
                          const D3D12DDI_CLEAR_VALUES *pClearValues,
                          D3D12DDI_HRESOURCE hResource)
 {
@@ -469,10 +507,22 @@ t12CreateHeapAndResourceCore(D3D12DDI_HDEVICE hDevice,
                    (unsigned long)hhr);
         }
 
-        HRESULT hr = ID3D12Device_CreateCommittedResource(
-            p->pDev, &props, hf, &desc,
-            t12InitialState(p, (UINT32)pResDesc->InitialResourceState, props.Type),
-            pClear, &IID_ID3D12Resource, (void **)&r->pResource);
+        HRESULT hr;
+        D3D12_RESOURCE_STATES initState = t12InitialState(
+            p, (UINT32)pResDesc->InitialResourceState, props.Type);
+        ID3D12Device8 *dev8 =
+            t12IsSamplerFeedbackDesc(&desc, pMipRegion) ? t12Dev8(p) : NULL;
+        if (dev8) {
+            D3D12_RESOURCE_DESC1 desc1;
+            t12ToDesc1(&desc, pMipRegion, &desc1);
+            hr = ID3D12Device8_CreateCommittedResource2(
+                dev8, &props, hf, &desc1, initState, pClear, NULL,
+                &IID_ID3D12Resource, (void **)&r->pResource);
+        } else {
+            hr = ID3D12Device_CreateCommittedResource(
+                p->pDev, &props, hf, &desc, initState, pClear,
+                &IID_ID3D12Resource, (void **)&r->pResource);
+        }
         TR_LOG_HR(hr, "12.CreateHeapAndResource(committed): type=%d w=%llu fmt=%d "
                "state=0x%x heapFlags=0x%x heapBytes=0x%llx heapAlign=0x%llx "
                "resFlags=0x%x primary=%d shared=%d -> 0x%08lx",
@@ -636,10 +686,22 @@ t12CreateHeapAndResourceCore(D3D12DDI_HDEVICE hDevice,
         }
         if (base && base->pPlaceHeap) {
             t12UseCpuLayout(p, r, pResDesc, &base->PlaceProps, &desc);
-            hr = ID3D12Device_CreatePlacedResource(
-                p->pDev, base->pPlaceHeap, off, &desc,
-                t12InitialState(p, (UINT32)pResDesc->InitialResourceState, base->PlaceProps.Type),
-                pClear, &IID_ID3D12Resource, (void **)&r->pResource);
+            D3D12_RESOURCE_STATES initState = t12InitialState(
+                p, (UINT32)pResDesc->InitialResourceState,
+                base->PlaceProps.Type);
+            ID3D12Device8 *dev8 =
+                t12IsSamplerFeedbackDesc(&desc, pMipRegion) ? t12Dev8(p) : NULL;
+            if (dev8) {
+                D3D12_RESOURCE_DESC1 desc1;
+                t12ToDesc1(&desc, pMipRegion, &desc1);
+                hr = ID3D12Device8_CreatePlacedResource1(
+                    dev8, base->pPlaceHeap, off, &desc1, initState, pClear,
+                    &IID_ID3D12Resource, (void **)&r->pResource);
+            } else {
+                hr = ID3D12Device_CreatePlacedResource(
+                    p->pDev, base->pPlaceHeap, off, &desc, initState, pClear,
+                    &IID_ID3D12Resource, (void **)&r->pResource);
+            }
             TR_LOG_HR(hr, "12.CreateHeapAndResource(placed): type=%d w=%llu fmt=%d "
                    "off=%llu state=0x%x -> 0x%08lx",
                    (int)pResDesc->ResourceType,
@@ -680,17 +742,18 @@ t12CreateHeapAndResourceCore(D3D12DDI_HDEVICE hDevice,
  * placeholder.  Placed and reserved resources are left without one: they
  * own no allocation on any driver -- residency belongs to their heap. */
 static HRESULT APIENTRY
-t12CreateHeapAndResource(D3D12DDI_HDEVICE hDevice,
-                         const D3D12DDIARG_CREATEHEAP_0001 *pHeapDesc,
-                         D3D12DDI_HHEAP hHeap,
-                         D3D12DDI_HRTRESOURCE hRTResource,
-                         const D3D12DDIARG_CREATERESOURCE_0003 *pResDesc,
-                         const D3D12DDI_CLEAR_VALUES *pClearValues,
-                         D3D12DDI_HRESOURCE hResource)
+t12CreateHeapAndResourceEx(D3D12DDI_HDEVICE hDevice,
+                           const D3D12DDIARG_CREATEHEAP_0001 *pHeapDesc,
+                           D3D12DDI_HHEAP hHeap,
+                           D3D12DDI_HRTRESOURCE hRTResource,
+                           const D3D12DDIARG_CREATERESOURCE_0003 *pResDesc,
+                           const D3D12DDI_MIP_REGION_0075 *pMipRegion,
+                           const D3D12DDI_CLEAR_VALUES *pClearValues,
+                           D3D12DDI_HRESOURCE hResource)
 {
-    const HRESULT hr = t12CreateHeapAndResourceCore(
-        hDevice, pHeapDesc, hHeap, hRTResource, pResDesc, pClearValues,
-        hResource);
+    const HRESULT hr = t12CreateHeapAndResourceCoreEx(
+        hDevice, pHeapDesc, hHeap, hRTResource, pResDesc, pMipRegion,
+        pClearValues, hResource);
     if (SUCCEEDED(hr) && pHeapDesc) {
         PTRITON12_DEVICE p = triton12Device(hDevice);
         PTRITON12_RESOURCE r = (PTRITON12_RESOURCE)hResource.pDrvPrivate;
@@ -707,6 +770,20 @@ t12CreateHeapAndResource(D3D12DDI_HDEVICE hDevice,
         }
     }
     return hr;
+}
+
+static HRESULT APIENTRY
+t12CreateHeapAndResource(D3D12DDI_HDEVICE hDevice,
+                         const D3D12DDIARG_CREATEHEAP_0001 *pHeapDesc,
+                         D3D12DDI_HHEAP hHeap,
+                         D3D12DDI_HRTRESOURCE hRTResource,
+                         const D3D12DDIARG_CREATERESOURCE_0003 *pResDesc,
+                         const D3D12DDI_CLEAR_VALUES *pClearValues,
+                         D3D12DDI_HRESOURCE hResource)
+{
+    return t12CreateHeapAndResourceEx(
+        hDevice, pHeapDesc, hHeap, hRTResource, pResDesc, NULL, pClearValues,
+        hResource);
 }
 
 static VOID APIENTRY
@@ -887,9 +964,18 @@ t12InfoCacheSlot(const D3D12_RESOURCE_DESC *desc, UINT extra)
 }
 
 static void
-t12HostAllocInfo(PTRITON12_DEVICE p, const D3D12_RESOURCE_DESC *desc,
-                 D3D12_RESOURCE_ALLOCATION_INFO *info)
+t12HostAllocInfoEx(PTRITON12_DEVICE p, const D3D12_RESOURCE_DESC *desc,
+                   const D3D12DDI_MIP_REGION_0075 *pMipRegion,
+                   D3D12_RESOURCE_ALLOCATION_INFO *info)
 {
+    ID3D12Device8 *dev8 =
+        t12IsSamplerFeedbackDesc(desc, pMipRegion) ? t12Dev8(p) : NULL;
+    if (dev8) {
+        D3D12_RESOURCE_DESC1 desc1;
+        t12ToDesc1(desc, pMipRegion, &desc1);
+        dev8->lpVtbl->GetResourceAllocationInfo2(dev8, info, 0, 1, &desc1, NULL);
+        return;
+    }
     const UINT slot = t12InfoCacheSlot(desc, 0);
     BOOL hit = FALSE;
     AcquireSRWLockShared(&t12InfoCacheLock);
@@ -914,13 +1000,21 @@ t12HostAllocInfo(PTRITON12_DEVICE p, const D3D12_RESOURCE_DESC *desc,
     }
 }
 
+static void
+t12HostAllocInfo(PTRITON12_DEVICE p, const D3D12_RESOURCE_DESC *desc,
+                 D3D12_RESOURCE_ALLOCATION_INFO *info)
+{
+    t12HostAllocInfoEx(p, desc, NULL, info);
+}
+
 static VOID APIENTRY
-t12CheckResourceAllocationInfo(D3D12DDI_HDEVICE hDevice,
-                               const D3D12DDIARG_CREATERESOURCE_0003 *pRes,
-                               D3D12DDI_RESOURCE_OPTIMIZATION_FLAGS OptFlags,
-                               UINT32 AlignmentRestriction,
-                               UINT VisibleNodeMask,
-                               D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 *pOut)
+t12CheckResourceAllocationInfoEx(D3D12DDI_HDEVICE hDevice,
+                                 const D3D12DDIARG_CREATERESOURCE_0003 *pRes,
+                                 const D3D12DDI_MIP_REGION_0075 *pMipRegion,
+                                 D3D12DDI_RESOURCE_OPTIMIZATION_FLAGS OptFlags,
+                                 UINT32 AlignmentRestriction,
+                                 UINT VisibleNodeMask,
+                                 D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 *pOut)
 {
     PTRITON12_DEVICE p = triton12Device(hDevice);
     (void)OptFlags; (void)VisibleNodeMask;
@@ -939,7 +1033,7 @@ t12CheckResourceAllocationInfo(D3D12DDI_HDEVICE hDevice,
     D3D12_RESOURCE_DESC desc;
     t12ResourceDesc(pRes, &desc);
     D3D12_RESOURCE_ALLOCATION_INFO info;
-    t12HostAllocInfo(p, &desc, &info);
+    t12HostAllocInfoEx(p, &desc, pMipRegion, &info);
 
     pOut->ResourceDataSize = info.SizeInBytes;
     UINT64 align = info.Alignment;
@@ -988,6 +1082,18 @@ t12CheckResourceAllocationInfo(D3D12DDI_HDEVICE hDevice,
             }
         }
     }
+}
+
+static VOID APIENTRY
+t12CheckResourceAllocationInfo(D3D12DDI_HDEVICE hDevice,
+                               const D3D12DDIARG_CREATERESOURCE_0003 *pRes,
+                               D3D12DDI_RESOURCE_OPTIMIZATION_FLAGS OptFlags,
+                               UINT32 AlignmentRestriction,
+                               UINT VisibleNodeMask,
+                               D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 *pOut)
+{
+    t12CheckResourceAllocationInfoEx(hDevice, pRes, NULL, OptFlags,
+                                     AlignmentRestriction, VisibleNodeMask, pOut);
 }
 
 static VOID APIENTRY
@@ -1235,10 +1341,11 @@ t12CreateHeapAndResource0075(D3D12DDI_HDEVICE hDevice,
                              D3D12DDI_HRESOURCE hResource)
 {
     (void)hSession;
-    return t12CreateHeapAndResource(
+    return t12CreateHeapAndResourceEx(
         hDevice, pHeapDesc, hHeap, hRTResource,
-        (const D3D12DDIARG_CREATERESOURCE_0003 *)pResDesc, pClearValues,
-        hResource);
+        (const D3D12DDIARG_CREATERESOURCE_0003 *)pResDesc,
+        pResDesc ? &pResDesc->SamplerFeedbackMipRegion : NULL,
+        pClearValues, hResource);
 }
 
 static VOID APIENTRY
@@ -1249,9 +1356,10 @@ t12CheckResourceAllocationInfo0075(D3D12DDI_HDEVICE hDevice,
                                    UINT VisibleNodeMask,
                                    D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 *pInfo)
 {
-    t12CheckResourceAllocationInfo(
-        hDevice, (const D3D12DDIARG_CREATERESOURCE_0003 *)pRes, Flags,
-        AlignmentRestriction, VisibleNodeMask, pInfo);
+    t12CheckResourceAllocationInfoEx(
+        hDevice, (const D3D12DDIARG_CREATERESOURCE_0003 *)pRes,
+        pRes ? &pRes->SamplerFeedbackMipRegion : NULL,
+        Flags, AlignmentRestriction, VisibleNodeMask, pInfo);
 }
 
 static VOID APIENTRY
@@ -1260,7 +1368,19 @@ t12CreateSamplerFeedbackUnorderedAccessView(D3D12DDI_HDEVICE hDevice,
                                             D3D12DDI_HRESOURCE hFeedback,
                                             D3D12DDI_CPU_DESCRIPTOR_HANDLE Dest)
 {
-    (void)hDevice; (void)hTarget; (void)hFeedback; (void)Dest;
+    PTRITON12_DEVICE p = triton12Device(hDevice);
+    PTRITON12_RESOURCE target = (PTRITON12_RESOURCE)hTarget.pDrvPrivate;
+    PTRITON12_RESOURCE feedback = (PTRITON12_RESOURCE)hFeedback.pDrvPrivate;
+    ID3D12Device8 *dev8 = t12Dev8(p);
+    if (!dev8)
+        return;
+    D3D12_CPU_DESCRIPTOR_HANDLE dst;
+    dst.ptr = (SIZE_T)Dest.ptr;
+    ID3D12Device8_CreateSamplerFeedbackUnorderedAccessView(
+        dev8,
+        target ? target->pResource : NULL,
+        feedback ? feedback->pResource : NULL,
+        dst);
 }
 
 void

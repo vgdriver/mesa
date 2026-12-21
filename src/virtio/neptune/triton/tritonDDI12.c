@@ -124,6 +124,10 @@ triton12DestroyDevice(D3D12DDI_HDEVICE hDevice)
             p->pScratchAlloc[i] = NULL;
         }
     }
+    if (p->pDev8) {
+        ID3D12Device8_Release(p->pDev8);
+        p->pDev8 = NULL;
+    }
     if (p->pDev) {
         ID3D12Device_Release(p->pDev);
         p->pDev = NULL;
@@ -502,9 +506,21 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
         if (OPT12_AT(0027)) {
             D3D12DDI_D3D12_OPTIONS_DATA_0027 *o =
                 (D3D12DDI_D3D12_OPTIONS_DATA_0027 *)pArgs->pData;
-            CAP12_HOST("OPTIONS.ProgrammableSamplePositionsTier",
-                       o->ProgrammableSamplePositionsTier, OPTIONS2,
-                       hc->options2.ProgrammableSamplePositionsTier);
+            /* D3D12Core.dll gates pfnResourceResolveSubresourceRegion (used
+             * by Sampler Feedback decode/encode) on ProgrammableSamplePositionsTier != 0
+             * in its DDI table setup, so expose tier 1 when Sampler Feedback is
+             * active even if the host leaves programmable sample positions off. */
+            if (hc->options2.ProgrammableSamplePositionsTier == 0 &&
+                hc->options7.SamplerFeedbackTier > 0)
+                CAP12_FIXED("OPTIONS.ProgrammableSamplePositionsTier",
+                            o->ProgrammableSamplePositionsTier, OPTIONS2,
+                            hc->options2.ProgrammableSamplePositionsTier,
+                            D3D12DDI_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1,
+                            "D3D12Core gates pfnResourceResolveSubresourceRegion on tier >= 1");
+            else
+                CAP12_HOST("OPTIONS.ProgrammableSamplePositionsTier",
+                           o->ProgrammableSamplePositionsTier, OPTIONS2,
+                           hc->options2.ProgrammableSamplePositionsTier);
         }
         if (OPT12_AT(0031)) {
             D3D12DDI_D3D12_OPTIONS_DATA_0031 *o =
@@ -634,9 +650,8 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
              * both 10. */
             CAP12_HOST("OPTIONS.MeshShaderTier", o->MeshShaderTier, OPTIONS7,
                        hc->options7.MeshShaderTier);
-            CAP12_TODO("OPTIONS.SamplerFeedbackTier", o->SamplerFeedbackTier,
-                       OPTIONS7, hc->options7.SamplerFeedbackTier, 0,
-                       "pfnCreateSamplerFeedbackUnorderedAccessView not implemented");
+            CAP12_HOST("OPTIONS.SamplerFeedbackTier", o->SamplerFeedbackTier,
+                       OPTIONS7, hc->options7.SamplerFeedbackTier);
         }
         if (OPT12_AT(0080)) {
             D3D12DDI_D3D12_OPTIONS_DATA_0080 *o =
